@@ -1,18 +1,4 @@
-/*  pe_out.c  —  Write Windows PE32+ executable (.exe)
- *
- *  Minimal PE32+ with:
- *  - MZ stub
- *  - PE header + optional header
- *  - .text section (code)
- *  - .rdata section (read-only data / strings)
- *  - Import table: kernel32.dll (WriteFile, GetStdHandle, ExitProcess)
- *
- *  Windows x64 calling convention:
- *    args: rcx, rdx, r8, r9  (shadow space 32 bytes required)
- *    syscalls not used — Win32 API calls instead
- *
- *  The runtime helpers are re-emitted for Windows ABI inside this file.
- */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,9 +8,7 @@
 #define SECTION_ALIGN    0x1000
 #define FILE_ALIGN       0x200
 
-
 /* helpers for pe code */
-
 
 /* import directory: kernel32 imports */
 typedef struct { uint32_t rva; char name[64]; } WinImport;
@@ -116,11 +100,7 @@ int pe_write(const char *path,
         IDA(0); IDA(0); /* hint = 0 */
         IDA_STR(win_imports[i].name);
         IDA_PAD2;
-        /* fill INT entry — must be a bare RVA (bit63=0 => import-by-name
-           via RVA to IMAGE_IMPORT_BY_NAME), NOT a full virtual address.
-           Storing IMAGE_BASE+rva here makes the loader dereference an
-           out-of-range RVA while binding imports, which crashes the
-           process at startup before any of our code runs. */
+       
         uint64_t hint_rva=(uint64_t)(uint32_t)(idata_rva+fn_off);
         uint8_t *p=idata_buf+int_off+i*8;
         for(int b=0;b<8;b++) p[b]=(uint8_t)(hint_rva>>(b*8));
@@ -132,14 +112,7 @@ int pe_write(const char *path,
         win_imports[i].rva=idata_rva+iat_off+i*8;
     }
 
-    /* --- patch `call [rip+disp32]` sites to point at their IAT slot ---
-       emit_win32_helpers() emits `FF 15 <disp32>` placeholders with
-       disp32=0 for GetStdHandle/WriteFile/ExitProcess. Those were never
-       being patched, so at runtime the CPU dereferenced whatever bytes
-       happened to follow the instruction as a function pointer and
-       jumped there — an access violation almost immediately after the
-       process started. Fix up disp32 = IAT_slot_VA - (address of next
-       instruction), i.e. standard RIP-relative addressing. */
+   
     for(int i=0;i<n_icalls;i++){
         int disp_off=icall_off[i];      /* offset of the disp32 field */
         int idx=icall_idx[i];           /* index into win_imports[] */
@@ -170,13 +143,8 @@ int pe_write(const char *path,
     /* null terminator already zeroed */
 
     /* --- patch calls to imported functions in code --- */
-    /* We need to patch CALL instructions that reference Win32 functions.
-       Since we can't do dynamic relocs easily, we use a trampoline:
-       For each import, emit a small stub:
-         mov rax, [rip+IAT_offset]
-         jmp rax
-       Then patch call sites to call the stub. */
-    /* For now: the code calls __win_GetStdHandle, __win_WriteFile, __win_ExitProcess */
+   
+   
     /* These are resolved as stubs at the end of the code section */
 
     /*  write file  */
@@ -240,11 +208,7 @@ int pe_write(const char *path,
     w4(fp,FILE_ALIGN);         /* size of headers (fits in FILE_ALIGN) */
     w4(fp,0);                  /* checksum */
     w2(fp,3);                  /* subsystem: console */
-    w2(fp,0x20);                /* DLL characteristics: NX_COMPAT only.
-                                    DYNAMIC_BASE (ASLR) is intentionally
-                                    NOT set: this writer emits no .reloc
-                                    section, so the image must always be
-                                    loaded at IMAGE_BASE as-is. */
+    w2(fp,0x20);               
     w8(fp,0x100000);           /* stack reserve */
     w8(fp,0x1000);             /* stack commit */
     w8(fp,0x100000);           /* heap reserve */

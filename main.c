@@ -17,10 +17,8 @@ extern char g_imported_modules[64][512];
 extern int  g_nimported;
 extern int  g_assert_count;
 
-/* v2.1 tooling */
 void ys_format(const char *src, int len);
 int  ys_check(Node *prog, const char *filename);
-
 
 /*  REPL */
 
@@ -53,7 +51,6 @@ static void run_repl(void){
     }
     fprintf(stdout,"\nBye!\n");
 }
-
 
 /*  ys test <file.y> */
 
@@ -103,7 +100,6 @@ static int run_tests(const char *tfile) {
     return (failed>0)?1:0;
 }
 
-
 /*  ys fmt <file.y> */
 
 static int run_fmt(const char *ffile) {
@@ -115,7 +111,6 @@ static int run_fmt(const char *ffile) {
     ys_format(fsrc,flen);
     return 0;
 }
-
 
 /*  ys check <file.y> */
 
@@ -130,9 +125,6 @@ static int run_check(const char *cfile) {
     int errs=ys_check(prog,cfile);
     return (errs>0)?1:0;
 }
-
-
-/*  ys vm <file.y>  —  v2.0 bytecode VM (experimental) */
 
 static int run_vm(const char *vfile) {
     FILE *f=fopen(vfile,"r");
@@ -180,7 +172,6 @@ static void usage(void){
         "  ys vm <file.y>             run via the bytecode VM (experimental, v2.0)\n"
         "  ys --help                  show this help\n");
 }
-
 
 /*  main */
 
@@ -268,11 +259,7 @@ int main(int argc,char **argv){
     if(do_compile){
         char out_buf[512];
         if(!outfile){
-            /* use the basename only -- we already chdir'd into infile's
-               directory above, so building the default name from the
-               full path here would double that directory and fopen()
-               inside ys_compile would fail looking for a nested
-               directory that doesn't exist. */
+           
             const char *base=infile;
             for(int di=0;infile[di];di++) if(infile[di]=='/'||infile[di]=='\\') base=infile+di+1;
             strncpy(out_buf,base,sizeof(out_buf)-10);

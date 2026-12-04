@@ -38,22 +38,10 @@ int elf_write(const char *path,
               /* relocs: each entry is {code_off, data_off} relative */
               int *reloc_code_offs, int *reloc_data_offs, int nrelocs,
               int entry_off,
-              /* code-address relocs: each entry is {code_off, target_code_off} --
-                 same RIP-relative 32-bit patch as the data relocs above, except
-                 the reference target is a label INSIDE the code section (e.g. a
-                 native callback function's own address, handed to an external
-                 library like sqlite3_exec) rather than the data section, so the
-                 patch is computed against code_vaddr instead of data_vaddr. */
+             
               int *ca_code_offs, int *ca_target_offs, int n_ca)
 {
-    /* Layout:
-     *   0x000  ELF header     (64 bytes)
-     *   0x040  2 × Phdr       (2 × 56 = 112 bytes)
-     *   0x0B0  padding to 0x1000
-     *   0x1000 code segment
-     *   0x1000+code_len  (align to page)
-     *   next page  data segment (rodata)
-     */
+   
     uint64_t eh_size    = sizeof(Elf64_Ehdr);
     uint64_t phdr_size  = sizeof(Elf64_Phdr);
     uint64_t code_off_f = PAGE_SIZE;               /* file offset of code */
@@ -62,12 +50,7 @@ int elf_write(const char *path,
     uint64_t data_off_f = code_off_f + ((code_filesz + PAGE_SIZE-1) & ~(PAGE_SIZE-1));
     uint64_t data_vaddr = LOAD_ADDR + data_off_f;
 
-    /* apply relocations: each is a RIP-relative 32-bit reference from code
-       to the data section. The instruction is: [code_off-4 .. code_off-1] = rel32
-       where rel32 = target_vaddr - (code_vaddr + code_off + 0)
-       Actually: the 4-byte slot at reloc_code_offs[i] should be:
-         data_vaddr + reloc_data_offs[i] - (code_vaddr + reloc_code_offs[i] + 4)
-    */
+   
     for(int i=0;i<nrelocs;i++){
         int coff=reloc_code_offs[i];
         int doff=reloc_data_offs[i];
@@ -173,37 +156,6 @@ int elf_write(const char *path,
     return 0;
 }
 
-/* ---- dynamically-linked ELF (PT_INTERP/PT_DYNAMIC) ----
-   For native compilation that needs to call into a real shared
-   library (starting with a couple of libc.so.6 functions as a proof
-   of concept; the eventual target is a real TLS library rather than
-   hand-rolling cryptography in assembly). Everything else this
-   compiler produces is fully static/freestanding by design — this is
-   a deliberate, narrow exception, not a general change to how the
-   native backend works.
-
-   Layout mirrors elf_write's two-PT_LOAD structure with three
-   additions: PT_PHDR, PT_INTERP (pointing at a hardcoded ld.so path),
-   and PT_DYNAMIC. The dynamic-linking metadata itself (.dynsym,
-   .dynstr, a minimal SysV .hash, .rela.dyn, and the .dynamic array)
-   is built here and appended right after the caller's `data` bytes,
-   still within the same RW LOAD segment — the caller only needs to
-   have already reserved an 8-byte zeroed GOT slot per import inside
-   `data` (see compiler.c's dynlink_import) and recorded its offset;
-   everything ELF-specific about turning that into a working import
-   lives here.
-
-   Import resolution is eager, not lazy: each import gets a plain
-   R_X86_64_GLOB_DAT relocation (not a PLT/JUMP_SLOT one), which ld.so
-   always resolves as part of ordinary load-time relocation
-   processing — so callers just do `mov reg,[got_slot]; call reg`,
-   no PLT trampoline stub needed at all.
-
-   This exact structure (down to the PT_PHDR offset/vaddr, which
-   matters more than it looks — see the comment on PT_PHDR below) was
-   validated against a real dynamically-linked run before being
-   ported here. */
-
 #define ET_DYN_PT_INTERP  3
 #define ET_DYN_PT_DYNAMIC 2
 #define ET_DYN_PT_PHDR    6
@@ -233,13 +185,7 @@ int elf_write_dynamic(const char *path,
     const char interp[] = "/lib64/ld-linux-x86-64.so.2";
     int interp_len = (int)sizeof(interp); /* includes NUL */
 
-    /* .dynstr: \0 + each needed lib\0 + each import name\0
-       Multiple DT_NEEDED entries just means "load all of these" — ld.so
-       still does one flat symbol search across everything loaded (this
-       library plus whatever ITS OWN DT_NEEDED pulls in transitively,
-       e.g. libssl.so.3 -> libcrypto.so.3), so which specific library an
-       import's symbol actually lives in was never something the
-       R_X86_64_GLOB_DAT relocation mechanism needed to know. */
+   
     uint8_t dynstr[2048]; int dynstr_len=0;
     dynstr[dynstr_len++]=0;
     int needed_str_off[16];
@@ -272,11 +218,7 @@ int elf_write_dynamic(const char *path,
         dynsym_len+=24;
     }
 
-    /* minimal SysV .hash: nbucket=1 so every symbol lands in bucket 0
-       regardless of its name's hash, chained in import order:
-       bucket[0] -> symtab index 1 -> chain[1]=2 -> ... -> 0 (STN_UNDEF,
-       end of chain). chain[0] is the reserved null-symbol slot and is
-       never traversed into, so it's just 0. */
+   
     int nbucket=1, nchain=nsyms;
     uint8_t hasht[2048]; int hasht_len=0;
     #define PUT32(buf,len,v) do{ (buf)[(len)]=(uint8_t)(v); (buf)[(len)+1]=(uint8_t)((v)>>8); (buf)[(len)+2]=(uint8_t)((v)>>16); (buf)[(len)+3]=(uint8_t)((v)>>24); (len)+=4; }while(0)
@@ -295,21 +237,7 @@ int elf_write_dynamic(const char *path,
         rela_len += 24;
     }
 
-    /* ---- layout ----
-       Unlike elf_write's two-segment layout (which starts code at a
-       fresh page, leaving the ELF header/phdrs uncovered by any
-       PT_LOAD segment — fine there, since nothing needs to read them
-       back), here the header+phdrs+interp+code all have to live in
-       ONE contiguous PT_LOAD(RX) segment starting at file offset 0.
-       The kernel computes AT_PHDR from the mapping that covers file
-       offset 0 (roughly: that segment's load address + e_phoff), so
-       if the phdr table isn't inside any LOAD segment at all,
-       main_map->l_phdr ends up NULL and rtld_setup_main_map's very
-       first phdr-table access (computing the load bias) segfaults —
-       this was the very next bug after the PT_PHDR offset/vaddr one
-       above, caught the same way (against the real compiler's larger
-       code_len, where code no longer starts at a page-aligned offset
-       the way the standalone prototype's smaller version did). */
+   
     uint64_t eh_size=sizeof(Elf64_Ehdr), phdr_size=sizeof(Elf64_Phdr);
     int nphdr=5; /* PHDR, INTERP, LOAD(code), LOAD(data), DYNAMIC */
     uint64_t hdr_region = eh_size + (uint64_t)nphdr*phdr_size;
@@ -360,10 +288,7 @@ int elf_write_dynamic(const char *path,
                         + (uint64_t)dynstr_len + (uint64_t)rela_len
                         + (dyn_off - (rela_off+(uint64_t)rela_len)) + (uint64_t)dyn_len;
 
-    /* apply the caller's regular rodata relocations exactly as
-       elf_write does (this also covers codegen's `lea r11,[rip+got_off]`
-       references into the GOT slots, since those are just ordinary
-       offsets within `data` from code's point of view) */
+   
     for(int i=0;i<nrelocs;i++){
         int coff=reloc_code_offs[i], doff=reloc_data_offs[i];
         int64_t target=(int64_t)(data_vaddr+(uint64_t)doff);
@@ -372,10 +297,7 @@ int elf_write_dynamic(const char *path,
         code[coff]=(uint8_t)rel32; code[coff+1]=(uint8_t)(rel32>>8);
         code[coff+2]=(uint8_t)(rel32>>16); code[coff+3]=(uint8_t)(rel32>>24);
     }
-    /* code-address relocations: a label inside the code section
-       itself (e.g. the sqlite_query_print callback's own entry
-       point, handed to sqlite3_exec as a function-pointer argument)
-       rather than a data-section offset. */
+   
     for(int i=0;i<n_ca;i++){
         int coff=ca_code_offs[i], toff=ca_target_offs[i];
         int64_t target=(int64_t)(code_vaddr+(uint64_t)toff);
@@ -399,16 +321,7 @@ int elf_write_dynamic(const char *path,
     fwrite(&eh,1,sizeof(eh),f);
 
     Elf64_Phdr ph;
-    /* PT_PHDR — p_vaddr/p_offset MUST describe where the phdr table
-       itself lives (right after the 64-byte Ehdr), NOT LOAD_ADDR/0.
-       Getting this wrong doesn't fail loudly: ld.so uses it to compute
-       the executable's load bias (l_addr = AT_PHDR - this p_vaddr),
-       and if that comes out non-zero, every address it derives from
-       the rest of .dynamic gets silently shifted by the difference —
-       this crashed deep inside ld.so's own audit-tag processing
-       (nothing to do with audit functionality itself, just the first
-       code path that happened to dereference a corrupted pointer)
-       when the standalone prototype had this wrong. */
+   
     memset(&ph,0,sizeof(ph));
     ph.p_type=ET_DYN_PT_PHDR; ph.p_flags=PF_R;
     ph.p_offset=eh_size; ph.p_vaddr=ph.p_paddr=LOAD_ADDR+eh_size;

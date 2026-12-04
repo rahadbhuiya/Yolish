@@ -1,8 +1,4 @@
-/*  formatter.c  —  v2.1: ys fmt
- *  Text-based source formatter for .y files.
- *  Normalizes indentation, removes trailing whitespace,
- *  preserves strings and comments.
- */
+
 
 #include "yolish.h"
 #include <stdio.h>

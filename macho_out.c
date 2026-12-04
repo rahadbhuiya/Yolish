@@ -49,28 +49,17 @@ typedef struct __attribute__((packed)){
     uint64_t stacksize;
 } EntryPointCommand;
 
-
 int macho_write(const char *path,
                 uint8_t *code, int code_len,
                 uint8_t *data, int data_len,
                 int *reloc_code, int *reloc_data, int nrelocs,
                 int entry_off)
 {
-    /* Layout:
-     * 0:        Mach-O header
-     * +sz_hdr:  load commands
-     * page-align: __TEXT,__text
-     * next page: __DATA,__cstring (rodata)
-     */
+   
 
     /* Compute header size */
     uint32_t hdr_sz = sizeof(MachHeader64);
-    /* Load commands:
-       1. LC_SEGMENT_64 "__TEXT"  with 1 section "__text"
-       2. LC_SEGMENT_64 "__DATA"  with 1 section "__cstring"
-       3. LC_SEGMENT_64 "__LINKEDIT" (required, empty)
-       4. LC_MAIN
-    */
+   
     uint32_t seg64_sz = sizeof(SegCommand64)+sizeof(Section64);
     uint32_t seg64_nosect_sz = sizeof(SegCommand64);
     uint32_t main_sz  = sizeof(EntryPointCommand);
@@ -211,15 +200,7 @@ int macho_write(const char *path,
     /* Data (strings) */
     if(data_len>0) fwrite(data,1,data_len,f);
 
-    /* Pad to linkedit_off. The __LINKEDIT load command above already
-     * declares fileoff=linkedit_off with filesize=0, but without this the
-     * file's real length stops right after `data` — shorter than what the
-     * segment table claims. That mismatch (a segment starting past the
-     * actual end-of-file) is enough to make `codesign` refuse to sign the
-     * binary, since it can't place the signature superblob at an offset
-     * that doesn't match the file's true size. Padding here makes the
-     * on-disk file agree with the declared layout so codesign has a
-     * well-formed __LINKEDIT region to extend. */
+   
     {
         long cur=ftell(f);
         for(long i=cur;i<(long)linkedit_off;i++) fputc(0,f);
@@ -236,22 +217,7 @@ int macho_write(const char *path,
     }
 #endif
 
-    /* macOS: an unsigned Mach-O executable is killed by the kernel's AMFI
-     * / code-signing enforcement before it ever executes a single
-     * instruction — this happens on both Apple Silicon *and* Intel Macs
-     * on modern macOS, not just arm64. The process shows up as SIGKILL
-     * (exit code 137) with zero output, because it never gets past
-     * execve(). This is true even for a completely trivial, no-syscall
-     * binary, which is why the earlier network-focused debugging never
-     * turned anything up: the bug is here, not in y.net.*.
-     *
-     * We don't hand-roll an LC_CODE_SIGNATURE + CodeDirectory blob here;
-     * instead we shell out to the system `codesign` tool to apply an
-     * ad-hoc signature ("-s -") after the file is written. This only
-     * runs (and only needs to run) when ys itself is executing on macOS
-     * and cross-compiling isn't in play; codesign isn't available on
-     * Linux/Windows build hosts, so failures there are silently ignored.
-     */
+   
 #ifdef __APPLE__
     {
         char cmd[600];

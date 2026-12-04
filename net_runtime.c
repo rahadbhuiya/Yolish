@@ -1,21 +1,4 @@
-/*
-   net_runtime.c — networking / TLS / HTTP client / hashmap engine
-   -------------------------------------------------------------------
-   Extracted from eval.c (v2.19) once that file grew large enough that
-   keeping this mostly-self-contained runtime layer separate became
-   worth the split. This file has no dependency on the AST/Env/
-   eval_node machinery — everything here operates on plain Val structs
-   and C types, called into from eval.c's call_builtin() dispatch
-   (which does need eval_node/Env, and stays in eval.c).
 
-   Covers:
-     - y.net.*      TCP client/server sockets (POSIX + Winsock)
-     - y.net.tls_*  TLS client sockets via OpenSSL (opt-in, YS_WITH_TLS)
-     - y.http.*     HTTP client built on the above
-     - y.map.*      hashmap engine (open addressing, linear probing)
-
-   See net_runtime.h for the declarations eval.c's dispatch code calls.
-*/
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #include "yolish.h"
@@ -43,8 +26,7 @@
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
 #  include <windows.h>
-   /* NOTE: building ys.exe on Windows with this file requires linking
-      against ws2_32 (e.g. `gcc ... -lws2_32` or add ws2_32.lib in MSVC). */
+  
 #  define YS_SOCK_INVALID INVALID_SOCKET
 #  define close(s) closesocket(s)
 #endif
@@ -77,12 +59,6 @@ typedef int ys_sock_t;
 
 #define YS_NET_CONNECT_TIMEOUT_MS 10000  /* 10s default connect timeout */
 
-/* connect(2)/getaddrinfo — returns the OS socket handle as a plain
-   integer (cast to int64_t), or -1 on failure with g_net_err set.
-   Uses a non-blocking connect + poll() with a timeout rather than a
-   bare blocking connect(), which could otherwise hang for the OS's
-   own TCP timeout (often much longer than 10s) against an unreachable
-   or silently-filtered address. */
 int64_t ys_net_connect(const char *host, int port){
     ys_net_ensure_init();
     char portbuf[16];
@@ -164,13 +140,6 @@ int64_t ys_net_connect(const char *host, int port){
     return (int64_t)s;
 }
 
-/* Loops until all of data is sent, an error occurs, or the connection
-   closes. A single send() syscall can write fewer bytes than requested
-   for large payloads ("short write") — treating that as "done" (the
-   previous behavior) silently truncates data if the caller doesn't
-   check and retry the remainder themselves, which almost nothing does
-   in practice. Returns the total bytes sent (== len on full success),
-   or -1 if nothing could be sent at all. */
 int64_t ys_net_send(int64_t sock, const char *data, int len){
     ys_sock_t s=(ys_sock_t)sock;
     int64_t total=0;
@@ -225,28 +194,6 @@ void ys_net_close(int64_t sock){
 #endif
 }
 
-/*
-   TLS (y.net.tls_*) — real TLS via OpenSSL, opt-in at build time
-   ------------------------------------------------------------------
-   NOT a custom crypto implementation — this wraps OpenSSL's SSL_*
-   API, an audited, industry-standard library, rather than hand-rolling
-   a TLS handshake/cipher suite/certificate parser. A from-scratch TLS
-   stack is a project on its own and not something to trust without
-   serious, dedicated security review.
-
-   Certificate verification IS enabled (SSL_VERIFY_PEER + hostname
-   verification via SSL_set1_host, using the system's default CA
-   trust store) — a connection to a server presenting an invalid,
-   expired, or mismatched-hostname certificate fails, it does not
-   silently proceed. SNI is sent (SSL_set_tlsext_host_name), required
-   by most modern virtual-hosted HTTPS servers.
-
-   Handles are a distinct id space from plain y.net.* socket fds
-   (offset by TLS_HANDLE_BASE) — a TLS handle must only be used with
-   y.net.tls_* functions, never with plain y.net.send/recv/close, and
-   vice versa. Mixing them is a programming error, not something this
-   layer tries to detect for you.
-*/
 #ifdef YS_WITH_TLS
 #define YS_TLS_MAX 64
 #define YS_TLS_HANDLE_BASE 1000000
@@ -346,27 +293,6 @@ void ys_tls_close(int64_t handle){
 }
 #endif /* YS_WITH_TLS */
 
-/*
-   HTTP client (y.http.get / y.http.post)
-   ---------------------------------------
-   A convenience layer on top of the y.net connect/send/recv functions
-   above (both the plain and TLS variants) — builds a
-   correct HTTP/1.1 request, sends it, reads the full response
-   (relying on "Connection: close" so a simple read-until-EOF is
-   sufficient framing for either Content-Length or chunked bodies),
-   and parses out the status code, headers, and body (decoding
-   chunked Transfer-Encoding if present). Returns a y.map with
-   "status" (int), "body" (string), and "headers" (a y.map of
-   lowercased header names to values), or nil on failure (check
-   y.net.last_error()).
-
-   Scope: no redirect following, no cookies, no compression
-   (Accept-Encoding is not sent, so a compliant server sends the body
-   uncompressed) — this is a basic client, not a full one.
-*/
-/* forward decls: the hashmap engine (ys_map_*) is defined further
-   below, but the HTTP client (right here) needs it for building the
-   headers/result maps */
 void ys_map_init(Val *m, int cap);
 void ys_map_set(Val *m, Val k, Val v);
 Val *ys_map_get(Val *m, Val k);
@@ -428,11 +354,6 @@ static int ys_url_parse(const char *url, YsUrl *out){
     return 1;
 }
 
-/* Reads from a socket (plain fd, or TLS handle when is_tls) until the
-   connection closes, growing a plain malloc'd buffer as needed —
-   NOT gc_alloc_str, since this is a C-side scratch buffer freed
-   before this function's caller ever hands anything back to Yolish
-   code. Returns NULL on a read error with nothing yet received. */
 static char *ys_http_read_all(int64_t handle, int is_tls, int *out_len){
     size_t cap=8192, len=0;
     char *buf=malloc(cap);
@@ -607,12 +528,6 @@ static Val ys_http_request_once(const char *method, const char *url, const char 
     return result;
 }
 
-/* Resolves a Location header against the URL it came from — Location
-   is very commonly just a path ("/login"), occasionally a full
-   absolute URL. This handles both; it does NOT handle relative paths
-   like "../x" or "x" without a leading slash beyond treating them as
-   host-root-relative, which covers the overwhelming majority of real
-   redirects without a full RFC 3986 relative-resolution algorithm. */
 static void ys_url_resolve(const char *base_url, const char *location, char *out, size_t outsz){
     if(strstr(location,"://")){ snprintf(out,(int)outsz,"%s",location); return; }
     YsUrl bu;
@@ -625,13 +540,6 @@ static void ys_url_resolve(const char *base_url, const char *location, char *out
 
 #define YS_HTTP_MAX_REDIRECTS 10
 
-/* Follows 3xx redirects automatically (up to YS_HTTP_MAX_REDIRECTS),
-   otherwise just forwards to ys_http_request_once. 303 always
-   downgrades to GET; 301/302 downgrade a POST to GET too (matching
-   curl/browser default behavior, for compatibility with servers that
-   rely on it); 307/308 preserve the original method and body — this
-   matches how virtually every mainstream HTTP client behaves by
-   default. */
 Val ys_http_request(const char *method, const char *url, const char *body, int body_len, const char *content_type){
     char cur_url[2048];
     snprintf(cur_url,sizeof(cur_url),"%s",url);
@@ -706,9 +614,6 @@ int64_t ys_net_listen(int port){
     return (int64_t)s;
 }
 
-/* accept(server_sock) -> a new connected client socket, or -1. Blocks
-   until a connection arrives, unless a timeout was set via
-   y.net.set_timeout on the listening socket — see that function. */
 int64_t ys_net_accept(int64_t server_sock){
     ys_sock_t s=(ys_sock_t)server_sock;
     ys_sock_t c = accept(s, NULL, NULL);
@@ -726,15 +631,6 @@ int64_t ys_net_accept(int64_t server_sock){
     return (int64_t)c;
 }
 
-/* set_timeout(sock, ms) -> bool. Sets SO_RCVTIMEO, the standard
-   portable way to time out either accept() (set on a listening
-   socket — a client just never showing up) or recv() (set on a
-   connected socket — the peer goes quiet). ms<=0 clears the timeout
-   (blocks indefinitely again, the default). On timeout, the
-   corresponding call returns -1 and y.net.last_error() reports
-   "accept timed out" / "recv timed out" specifically, distinguishable
-   from other failures. connect() already has its own built-in 10s
-   timeout (see ys_net_connect) and isn't affected by this. */
 int ys_net_set_timeout(int64_t sock, int ms){
     ys_sock_t s=(ys_sock_t)sock;
     if(ms<0) ms=0;
@@ -748,18 +644,6 @@ int ys_net_set_timeout(int64_t sock, int ms){
     return setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv))==0;
 #endif
 }
-
-/*
-   UDP (y.net.udp_*)
-   -------------------
-   Connectionless datagram sockets — no handshake, no ordering/
-   delivery guarantees, each send/recv is one whole packet. Uses the
-   same YS_SOCK_INVALID/ys_sock_t infrastructure as the TCP code above,
-   and reuses ys_net_close/ys_net_set_timeout as-is (closing or
-   setting a receive timeout on a UDP socket is identical to doing so
-   on a TCP one at the OS level — no UDP-specific behavior needed
-   there).
-*/
 
 /* udp_socket() -> an unbound UDP socket (OS assigns a local port on
    first send), for a "client" that only sends/receives replies. */
@@ -802,13 +686,6 @@ int64_t ys_udp_bind(int port){
     return (int64_t)s;
 }
 
-/* udp_send(sock, host, port, data) -> bytes sent, or -1. host is
-   resolved fresh on every call (getaddrinfo, same as TCP connect) —
-   simpler than caching a resolved address, and sending is rare enough
-   relative to the cost of a DNS lookup that this isn't worth
-   optimizing yet. UDP sends are one full datagram in one syscall (no
-   short-write concept the way a TCP stream has), so unlike
-   ys_net_send there's no retry loop needed here. */
 int64_t ys_udp_send(int64_t sock, const char *host, int port, const char *data, int len){
     ys_sock_t s=(ys_sock_t)sock;
     struct addrinfo hints, *res=NULL;
@@ -828,12 +705,6 @@ int64_t ys_udp_send(int64_t sock, const char *host, int port, const char *data, 
     return (int64_t)n;
 }
 
-/* udp_recv(sock, maxlen) -> a y.map {data, host, port} describing the
-   received datagram and who sent it (unlike TCP, where the peer is
-   already known from connect()/accept(), a UDP socket can receive
-   from anyone, so the sender's address is essential — e.g. to reply
-   to it — not just a nice-to-have), or nil on failure. Blocks until a
-   datagram arrives unless y.net.set_timeout was called on sock. */
 Val ys_udp_recv(int64_t sock, int maxlen){
     ys_sock_t s=(ys_sock_t)sock;
     if(maxlen<=0) maxlen=1024;
@@ -883,21 +754,6 @@ Val ys_udp_recv(int64_t sock, int maxlen){
     return result;
 }
 
-/*
-   Hashmap (y.map.*)
-   -----------------
-   Open-addressing hash table with linear probing, storing parallel
-   Val arrays (map_keys/map_vals) directly on the Val struct itself —
-   same GC-tracked-buffer pattern as arr_data/field_vals. Keys must be
-   YS_STR, YS_INT, or YS_BOOL (the hashable, comparable-by-value cases);
-   anything else is rejected by the y.map.set/get/... builtins.
-
-   DESIGN NOTE (documented in DOCS.md): unlike y.push/y.pop, which are
-   explicitly immutable (always return a new array), maps are mutated
-   IN PLACE through their shared map_keys/map_vals pointers — the usual
-   hashmap contract, and necessary for O(1) amortized inserts. This is
-   a deliberate, documented exception to the array convention.
-*/
 static uint64_t ys_map_hash(Val *k){
     if(k->type==YS_STR){
         uint64_t h=1469598103934665603ULL; /* FNV-1a */
@@ -930,10 +786,6 @@ void ys_map_init(Val *m, int cap){
     m->map_cap=cap;
 }
 
-/* Returns the slot index for key k. *found=1 + index of the live entry
-   if k is present; *found=0 + index of the first empty/tombstone slot
-   along the probe sequence otherwise (i.e. where to insert). map_cap is
-   always a power of two so `& (cap-1)` is a valid fast modulo. */
 static int ys_map_find_slot(Val *m, Val *k, int *found){
     uint64_t h=ys_map_hash(k);
     int cap=m->map_cap;
@@ -997,15 +849,6 @@ int ys_map_delete(Val *m, Val k){
 }
 int ys_map_key_ok(Val *k){ return k->type==YS_STR||k->type==YS_INT||k->type==YS_BOOL; }
 
-/* Recomputes live entry count by scanning, rather than trusting the
-   cached map_len field. map_len is a plain scalar, so mutating it on
-   one Val "copy" (e.g. inside a builtin that receives m by value) does
-   NOT propagate to every other copy of the same map still holding the
-   same underlying map_keys/map_vals buffer — only pointer fields share
-   state automatically. Scanning is the only way to get a length that's
-   correct no matter which copy — or which execution engine (tree-walk
-   interpreter vs bytecode VM, which run builtins through independent
-   variable-storage mechanisms) — is asking. */
 int ys_map_count_live(Val *m){
     if(m->type!=YS_MAP || !m->map_keys) return 0;
     int n2=0;
@@ -1013,21 +856,9 @@ int ys_map_count_live(Val *m){
         if(!ys_map_slot_empty(&m->map_keys[i]) && !ys_map_slot_tomb(&m->map_keys[i])) n2++;
     return n2;
 }
-/* y.db.sqlite_* — thin SQLite client (opt-in, YS_WITH_SQLITE). Kept
-   deliberately narrow: open a file (or ":memory:"), run one SQL
-   statement with sqlite3_exec's callback=NULL (fire-and-forget —
-   CREATE/INSERT/UPDATE/DELETE, no row results read back, same
-   "no general string/array return type" ceiling y.net.recv's
-   print-not-return native sibling already lives under), close, and
-   (see ys_db_sqlite_query below) read query results back as an array
-   of rows. */
+
 #ifdef YS_WITH_SQLITE
-/* sqlite3.h's dev-header may not be installed everywhere ys is built,
-   but the tiny slice of its C API used below is stable/frozen (SQLite
-   guarantees strict backward ABI compatibility across the 3.x series),
-   so these are declared directly rather than requiring the full
-   header. If sqlite3.h happens to already be on the include path this
-   still matches it exactly -- same types, same signatures. */
+
 typedef struct sqlite3 sqlite3;
 #define SQLITE_OK 0
 extern int sqlite3_open(const char *filename, sqlite3 **ppDb);
@@ -1074,11 +905,6 @@ typedef struct {
     int hit_cap;
 } ys_sqlite_query_ctx;
 
-/* The actual function sqlite3_exec calls per row. Just forwards to
-   the caller's callback (unpacked to plain C strings, exactly what
-   sqlite3_exec itself hands us — no real typing available at this
-   API level) and stops once max_rows is reached by returning
-   non-zero, which makes sqlite3_exec abort further row callbacks. */
 static int ys_sqlite_query_trampoline(void *ud, int ncol, char **vals, char **names){
     ys_sqlite_query_ctx *ctx=(ys_sqlite_query_ctx*)ud;
     if(ctx->count>=ctx->max_rows){ ctx->hit_cap=1; return 1; }
@@ -1093,9 +919,7 @@ int ys_db_sqlite_query(int64_t handle, const char *sql, int max_rows, ys_db_row_
     ys_sqlite_query_ctx ctx; ctx.cb=cb; ctx.user_data=user_data; ctx.max_rows=max_rows; ctx.count=0; ctx.hit_cap=0;
     char *errmsg=NULL;
     int rc=sqlite3_exec(db, sql?sql:"", ys_sqlite_query_trampoline, &ctx, &errmsg);
-    /* SQLITE_ABORT (rc!=SQLITE_OK) caused by hitting max_rows on
-       purpose isn't a real error -- only report one if the abort
-       came from somewhere else (a genuine SQL/runtime error). */
+   
     if(rc!=SQLITE_OK && !ctx.hit_cap){
         ys_net_set_err(errmsg?errmsg:"sqlite3_exec failed");
         if(errmsg) sqlite3_free(errmsg);
@@ -1106,21 +930,6 @@ int ys_db_sqlite_query(int64_t handle, const char *sql, int max_rows, ys_db_row_
 }
 #endif
 
-/* ==========================================================================
-   y.db.pg_* — PostgreSQL client, wire protocol v3, implemented from
-   scratch. See net_runtime.h's comment on ys_db_pg_connect for the
-   scope (trust/MD5 auth only, no SCRAM-SHA-256 yet; text-format
-   results only). Uses ys_net_connect for the raw socket and plain
-   send()/recv() for everything after that -- no external library.
-   ========================================================================== */
-
-/* ---- MD5 (RFC 1321), self-contained: PostgreSQL's MD5 auth needs
-   md5(md5(password+username) as hex + salt) as hex, and there's no
-   guarantee any crypto library is linked into this build (OpenSSL is
-   only pulled in under YS_WITH_TLS) -- so it's implemented directly
-   here rather than adding a hard dependency just for one hash. This
-   is the standard reference algorithm, nothing PostgreSQL-specific
-   about the implementation itself. */
 typedef struct { uint32_t state[4]; uint64_t count; unsigned char buf[64]; } ys_md5_ctx;
 
 static void ys_md5_transform(uint32_t state[4], const unsigned char block[64]){
@@ -1192,13 +1001,6 @@ void ys_md5_hex(const void *data, size_t len, char out[33]){
     out[32]=0;
 }
 
-/* ---- wire helpers: raw send/recv over the plain socket fd
-   ys_net_connect already gives us. All-or-nothing (loops until the
-   full length is sent/received or the connection dies) -- Postgres
-   messages are usually small (well under one TCP segment) so this
-   rarely loops more than once in practice, but relying on a single
-   send()/recv() call moving the whole buffer isn't guaranteed by the
-   socket API and isn't assumed here. */
 static int ys_pg_send_all(int fd, const void *buf, size_t len){
     const unsigned char *p=(const unsigned char*)buf;
     size_t sent=0;
@@ -1230,11 +1032,6 @@ static uint16_t ys_pg_get_u16(const unsigned char *p){
     return (uint16_t)(((uint16_t)p[0]<<8)|(uint16_t)p[1]);
 }
 
-/* Reads one backend message: 1-byte type + 4-byte length (length
-   INCLUDES itself but not the type byte, per the protocol) +
-   (length-4) bytes of payload. Caller owns *payload (malloc'd here,
-   NULL if payload is empty) and must free() it. Returns the message
-   type byte, or 0 on a read/connection error. */
 static char ys_pg_read_msg(int fd, unsigned char **payload, uint32_t *paylen){
     unsigned char hdr[5];
     if(ys_pg_recv_all(fd,hdr,5)!=0) return 0;
@@ -1250,23 +1047,6 @@ static char ys_pg_read_msg(int fd, unsigned char **payload, uint32_t *paylen){
     return type;
 }
 
-/* Handle table: unlike SQLite's sqlite3* (one pointer is everything
-   sqlite3_exec/close need), a Postgres connection here is just a
-   plain socket fd -- and fds are small non-negative integers that
-   would collide with "0 or positive means success" return-value
-   conventions used elsewhere (e.g. -1 already means "connect
-   failed"), so the raw fd doubles as the handle directly, same as
-   how y.net.connect's own TCP handles already work. No separate
-   table needed. */
-
-/* Forward-declared: implemented further down, after the SHA-256/
-   HMAC/PBKDF2/Base64 primitives it depends on. Runs the full
-   SCRAM-SHA-256 SASL exchange (RFC 5802 + RFC 7677) once the server
-   has already sent AuthenticationSASL (auth_type 10) -- everything
-   from the client's SASLInitialResponse through verifying the
-   server's final signature. Returns 0 on success, -1 on failure
-   (auth rejected, malformed message, or the server's signature not
-   verifying -- treated as a hard failure, not silently ignored). */
 static int ys_pg_do_scram(int fd, const char *user, const char *password,
                            const unsigned char *mechanisms, uint32_t mechanisms_len);
 
@@ -1275,10 +1055,7 @@ int64_t ys_db_pg_connect(const char *host, int port, const char *user, const cha
     if(s64<0) return -1; /* ys_net_set_err already called by ys_net_connect */
     int fd=(int)s64;
 
-    /* StartupMessage: int32 length, int32 protocol version (3.0),
-       then a series of "key\0value\0" pairs, terminated by a lone \0.
-       No leading type byte -- StartupMessage is the one message in
-       the whole protocol that doesn't have one. */
+   
     char msg[512]; size_t p=4; /* leave room for the length prefix */
     ys_pg_put_u32((unsigned char*)msg,0); /* placeholder, filled in below */
     uint32_t proto=0x00030000;
@@ -1298,9 +1075,7 @@ int64_t ys_db_pg_connect(const char *host, int port, const char *user, const cha
         close(fd); ys_net_set_err("pg_connect: failed sending startup message"); return -1;
     }
 
-    /* Auth phase: server sends Authentication* messages (type 'R')
-       until it either accepts (auth_type 0) or the connection ends
-       in an ErrorResponse ('E'). */
+   
     for(;;){
         unsigned char *payload=NULL; uint32_t plen=0;
         char type=ys_pg_read_msg(fd,&payload,&plen);
@@ -1378,14 +1153,6 @@ int64_t ys_db_pg_connect(const char *host, int port, const char *user, const cha
     return (int64_t)fd;
 }
 
-/* Shared by pg_exec and pg_query: sends a Simple Query message and
-   reads the response until ReadyForQuery. If cb is non-NULL, each
-   DataRow is unpacked into plain C strings and handed to it (capped
-   at max_rows, same "hitting the cap isn't an error" convention as
-   y.db.sqlite_query); if cb is NULL, rows are read and discarded
-   (that's what pg_exec uses this for). Returns the row count seen
-   (0 for statements with no RowDescription, e.g. INSERT/UPDATE/DDL)
-   or -1 on error. */
 static int ys_pg_run_query(int64_t handle, const char *sql, int max_rows, ys_db_row_cb cb, void *user_data){
     if(handle<0) return -1;
     int fd=(int)handle;
@@ -1486,17 +1253,6 @@ void ys_db_pg_close(int64_t handle){
     close(fd);
 }
 
-/* ==========================================================================
-   SCRAM-SHA-256 support for y.db.pg_connect (RFC 5802 SCRAM +
-   RFC 7677 SCRAM-SHA-256), all self-contained: SHA-256, HMAC-SHA256,
-   PBKDF2-HMAC-SHA256, and Base64 encode/decode, none of it relying on
-   any crypto library (same reasoning as the MD5 implementation
-   above -- OpenSSL is only linked under YS_WITH_TLS). This is
-   PostgreSQL's actual default auth method since version 14; MD5
-   above only covers servers explicitly reconfigured away from it.
-   ========================================================================== */
-
-/* ---- SHA-256 (FIPS 180-4), self-contained ---- */
 typedef struct { uint32_t state[8]; uint64_t count; unsigned char buf[64]; } ys_sha256_ctx;
 
 static uint32_t ys_sha256_rotr(uint32_t x, int n){ return (x>>n)|(x<<(32-n)); }
@@ -1566,7 +1322,6 @@ static void ys_sha256(const void *data, size_t len, unsigned char out[32]){
     ys_sha256_final(&ctx,out);
 }
 
-/* ---- HMAC-SHA256 (RFC 2104) ---- */
 static void ys_hmac_sha256(const unsigned char *key, size_t keylen,
                             const unsigned char *msg, size_t msglen,
                             unsigned char out[32]){
@@ -1585,9 +1340,6 @@ static void ys_hmac_sha256(const unsigned char *key, size_t keylen,
     ys_sha256_final(&ctx,out);
 }
 
-/* ---- PBKDF2-HMAC-SHA256 (RFC 2898), SCRAM's "Hi" function -- for
-   SCRAM specifically dkLen is always exactly 32 (one SHA-256 block),
-   so this doesn't implement the general multi-block PBKDF2 case. ---- */
 static void ys_pbkdf2_hmac_sha256_scram(const unsigned char *password, size_t passlen,
                                          const unsigned char *salt, size_t saltlen,
                                          uint32_t iterations, unsigned char out[32]){
@@ -1605,8 +1357,6 @@ static void ys_pbkdf2_hmac_sha256_scram(const unsigned char *password, size_t pa
     }
 }
 
-/* ---- Base64 (RFC 4648), plain -- SCRAM messages carry salts, nonces
-   and proofs base64-encoded. ---- */
 static const char ys_b64_chars[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 static int ys_b64_encode(const unsigned char *in, size_t inlen, char *out, size_t outcap){
@@ -1651,18 +1401,8 @@ static int ys_b64_decode(const char *in, unsigned char *out, size_t outcap){
     return (int)oi;
 }
 
-/* ---- SCRAM-SHA-256 client (RFC 5802 + RFC 7677) ----
-   Only SCRAM-SHA-256 (not the -PLUS/channel-binding variant, which
-   this doesn't implement) is requested regardless of what the
-   server's mechanism list offers — every real PostgreSQL server that
-   advertises SCRAM-SHA-256-PLUS also advertises plain SCRAM-SHA-256
-   alongside it, so this doesn't need to actually parse the
-   mechanisms list, just proceed with the one mechanism it knows. */
 static void ys_scram_client_nonce(char *out, int n){
-    /* Printable, comma-free characters (comma is SCRAM's field
-       separator) -- doesn't need to be the full base64 alphabet,
-       just needs to be unique per connection. /dev/urandom for real
-       randomness rather than rand(). */
+   
     static const char charset[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     unsigned char raw[64];
     FILE *f=fopen("/dev/urandom","rb");
@@ -1672,9 +1412,6 @@ static void ys_scram_client_nonce(char *out, int n){
     out[n]=0;
 }
 
-/* Finds "key=" within a comma-separated SCRAM message and copies the
-   value (up to the next comma or end of string) into out. Returns
-   the value's length, or -1 if not found. */
 static int ys_scram_find_field(const char *msg, size_t msglen, char key, char *out, size_t outcap){
     for(size_t i=0;i+1<msglen;i++){
         if(msg[i]==key && msg[i+1]=='=' && (i==0 || msg[i-1]==',')){
@@ -1738,9 +1475,7 @@ static int ys_pg_do_scram(int fd, const char *user, const char *password,
     int saltlen=ys_b64_decode(salt_b64,salt,sizeof(salt));
     if(saltlen<=0){ free(payload); ys_net_set_err("pg_connect: bad base64 salt in server-first-message"); return -1; }
 
-    /* client-final-message-without-proof: "c=biws,r=<combined_nonce>"
-       -- "biws" is base64("n,,"), the gs2 header re-sent verbatim,
-       fixed since no channel binding is ever used here. */
+   
     char client_final_noproof[96];
     snprintf(client_final_noproof,sizeof(client_final_noproof),"c=biws,r=%s",combined_nonce);
 
@@ -1768,9 +1503,7 @@ static int ys_pg_do_scram(int fd, const char *user, const char *password,
     snprintf(client_final,sizeof(client_final),"%s,p=%s",client_final_noproof,proof_b64);
     size_t cfin_len=strlen(client_final);
 
-    /* SASLResponse: 'p' message, just the client-final-message bytes
-       this time -- no mechanism-name framing (that was only needed
-       for the *initial* response). */
+   
     {
         unsigned char buf[256]; size_t p=5;
         memcpy(buf+p,client_final,cfin_len); p+=cfin_len;
@@ -1778,10 +1511,7 @@ static int ys_pg_do_scram(int fd, const char *user, const char *password,
         if(ys_pg_send_all(fd,buf,p)!=0){ ys_net_set_err("pg_connect: failed sending SASLResponse"); return -1; }
     }
 
-    /* AuthenticationSASLFinal: payload is "v=<base64(ServerSignature)>".
-       Verified against our own independently-computed expectation --
-       this is what actually proves the server knows the real
-       SaltedPassword, not just that it accepted our proof. */
+   
     unsigned char *fpayload=NULL; uint32_t flen=0;
     char ftype=ys_pg_read_msg(fd,&fpayload,&flen);
     if(ftype!='R' || flen<4){ free(fpayload); ys_net_set_err("pg_connect: malformed SASL final message"); return -1; }

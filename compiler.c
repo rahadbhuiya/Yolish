@@ -1,15 +1,4 @@
-/*  compiler.c  —  Yolish → x86-64 native code
- *
- *  Supports: int/bool/string variables, functions, if/else,
- *  while, for-range, return, y.println, y.print, y.exit,
- *  arithmetic (+,-,*,/,%), comparisons, logical &&/||/!
- *
- *  Calling convention: System V AMD64 (Linux/macOS) or
- *  Microsoft x64 (Windows) selected at emit time.
- *
- *  All values are 64-bit integers on the stack.
- *  Strings are stored as read-only data pointers.
- */
+
 
 #include "yolish.h"
 #include "net_runtime.h"
@@ -63,23 +52,12 @@ static int data_add_str(const char *s){
     return off;
 }
 
-/* add raw bytes (not NUL-terminated, may contain embedded zeros) to
-   rodata, return offset. Used for the DNS query packet, which has
-   zero bytes as structural content (QNAME label terminator, QDCOUNT
-   high byte, etc.) so data_add_str's NUL-scan would truncate it. */
 static int data_add_bytes(const uint8_t *b, int len){
     int off=data_len;
     for(int i=0;i<len;i++) data_buf[data_len++]=b[i];
     return off;
 }
 
-/* true if s is a plain dotted-decimal IPv4 literal (digits and dots
-   only, e.g. "93.184.216.34") — the fast path that skips DNS
-   entirely and reuses the original octet-parsing __ys_net_connect.
-   Anything containing a letter (or anything else) is treated as a
-   hostname needing resolution. Doesn't validate octet ranges/count;
-   __ys_net_connect's own parser is just as forgiving of malformed
-   input, so this only needs to distinguish the two *shapes*. */
 static int is_ipv4_literal(const char *s){
     if(!*s) return 0;
     for(const char *p=s; *p; p++){
@@ -88,23 +66,10 @@ static int is_ipv4_literal(const char *s){
     return 1;
 }
 
-/* true if s looks like an IPv6 literal ("::1", "2001:db8::1", etc.) --
-   the one character that never appears in a hostname, IPv4 literal, or
-   port number but always appears in an IPv6 address (at minimum "::")
-   is ':', so that alone is a safe, sufficient shape test here. Actual
-   validation happens in parse_ipv6_literal. */
 static int is_ipv6_literal(const char *s){
     return strchr(s,':') != NULL;
 }
 
-/* Parse a single run of ':'-separated IPv6 groups containing no "::"
-   (parse_ipv6_literal splits on "::" itself and calls this once per
-   side). Up to 8 16-bit groups go into out, returned as the group
-   count, or -1 on anything malformed. An empty run (s=="", the case
-   where "::" sits at the very start or end of the whole address)
-   yields 0 groups. If the last field contains a '.', it's treated as
-   a trailing embedded IPv4 address (the "192.168.1.1" in
-   "::ffff:192.168.1.1") and expands to exactly 2 groups instead of 1. */
 static int parse_ipv6_group_run(const char *s, uint16_t *out){
     if(*s=='\0') return 0;
     int n=0;
@@ -142,16 +107,6 @@ static int parse_ipv6_group_run(const char *s, uint16_t *out){
     return n;
 }
 
-/* Parse an IPv6 literal into 16 raw bytes, entirely portable (no
-   platform networking headers) since this file is cross-compiled for
-   Windows/mingw and macOS as well as Linux, and inet_pton lives in a
-   different, not-always-present header on each (this broke the
-   Windows build the first time around: arpa/inet.h doesn't exist
-   under mingw). Handles "::" zero-compression (at most one, per RFC)
-   and a trailing embedded IPv4 tail. Returns 1 on success, 0 if s
-   isn't a valid IPv6 address (caller falls back to the
-   unresolved-symbol safety net, same as any other unsupported
-   y.net.connect argument shape). */
 static int parse_ipv6_literal(const char *s, uint8_t out[16]){
     const char *dc = strstr(s,"::");
     uint16_t groups[8];
@@ -188,14 +143,6 @@ static int parse_ipv6_literal(const char *s, uint8_t out[16]){
     return 1;
 }
 
-/* Build a DNS query packet (header + QNAME + QTYPE=AAAA + QCLASS=IN)
-   for a hostname literal, entirely at compile time. Identical to
-   build_dns_query except QTYPE=28 (AAAA) instead of 1 (A) -- kept as a
-   separate function rather than a shared helper with a type parameter
-   since the two query buffers need to coexist at runtime (A tried
-   first, AAAA as fallback) and duplicating twelve lines is clearer
-   here than threading a type flag through call sites that only ever
-   pass a compile-time constant anyway. */
 static int build_dns_query_aaaa(const char *host, uint8_t *out){
     int p=0;
     out[p++]=0x12; out[p++]=0x34;             /* transaction ID */
@@ -219,19 +166,6 @@ static int build_dns_query_aaaa(const char *host, uint8_t *out){
     return p;
 }
 
-/* ---- ELF dynamic linking (PT_INTERP/PT_DYNAMIC) ----
-   The native backend is fully static/freestanding by design (no
-   libc, no dynamic linking at all) everywhere else in this file. This
-   is a deliberate, narrow exception for importing a handful of real
-   functions from an actual shared library — the motivating goal is a
-   real TLS library eventually, rather than hand-rolling cryptography
-   in raw machine code, which would be a serious security risk with
-   no review process behind it. TARGET_LINUX/x86-64 only for now.
-
-   This mechanism (and elf_write_dynamic in elf_out.c, which does the
-   actual ELF-structure work) was validated against a standalone
-   hand-built prototype before being ported here — see
-   elf_write_dynamic's comments for the two real bugs that caught. */
 static int g_dyn_enabled = 0;
 #define MAX_DYN_IMPORTS 32
 typedef struct { char name[64]; int got_off; } DynImport;
@@ -241,27 +175,12 @@ static int g_dyn_nimports = 0;
 static char g_dyn_needed[MAX_DYN_NEEDED][64];
 static int g_dyn_nneeded = 0;
 
-/* Registers name ("libssl.so.3" etc.) as a DT_NEEDED library for this
-   binary, if not already registered. libc.so.6 is always included
-   (see ys_compile's dynlink finalization) since every import so far
-   has come from it or, transitively, from something libc itself
-   depends on; other libraries (a TLS library, eventually) call this
-   explicitly before importing any of their symbols. Multiple needed
-   libraries don't need any change to how imports themselves resolve
-   — see elf_write_dynamic's comment on why. */
 static void dynlink_need_library(const char *libname){
     g_dyn_enabled = 1;
     for(int i=0;i<g_dyn_nneeded;i++) if(strcmp(g_dyn_needed[i],libname)==0) return;
     if(g_dyn_nneeded<MAX_DYN_NEEDED) snprintf(g_dyn_needed[g_dyn_nneeded++],64,"%s",libname);
 }
 
-/* Reserves (or reuses, if already imported) an 8-byte zeroed GOT slot
-   in data_buf for symname, and returns its offset. Once ld.so
-   processes this import's R_X86_64_GLOB_DAT relocation at load time
-   (see elf_write_dynamic), that slot holds symname's resolved
-   address — codegen calls it with `lea r11,[rip+got_off]` (the usual
-   RELOC_DATA pattern) `; mov reg,[r11] ; call reg`. No PLT trampoline
-   needed since this is eager (load-time), not lazy, resolution. */
 static int dynlink_import(const char *symname){
     g_dyn_enabled = 1;
     for(int i=0;i<g_dyn_nimports;i++)
@@ -276,12 +195,6 @@ static int dynlink_import(const char *symname){
     return off;
 }
 
-/* Build a DNS query packet (header + QNAME + QTYPE=A + QCLASS=IN) for
-   a hostname literal, entirely at compile time — safe because the
-   hostname is already required to be a compile-time string literal,
-   same as the IPv4 case. Writes into out (caller-sized buffer, host
-   length + 16 bytes is always enough) and returns the packet length.
-   Mirrors the verified prototype in proto/dnstest.c build_query(). */
 static int build_dns_query(const char *host, uint8_t *out){
     int p=0;
     out[p++]=0x12; out[p++]=0x34;             /* transaction ID */
@@ -315,13 +228,6 @@ static void add_reloc(RelocKind k, int code_off, int target_off){
     relocs[nrelocs++]=(Reloc){k,code_off,target_off};
 }
 
-/* Windows: indirect call through an IAT slot, e.g. `call [rip+disp32]`.
-   Import index must match win_imports[] order in pe_out.c:
-   0=GetStdHandle, 1=WriteFile, 2=ExitProcess.
-   Emits the correct 6-byte FF 15 <disp32> encoding (a prior version
-   emitted an extra stray byte here, misaligning the instruction stream)
-   and records the disp32 offset via RELOC_CODE so pe_write can patch it
-   to point at the real IAT slot once section layout is known. */
 /* forward decl: g_target is defined further below, but the ABI helpers
    right after add_import_call() need to branch on it */
 static Target g_target;
@@ -332,11 +238,6 @@ static void add_import_call(int import_idx){
     emit_i32(0);
 }
 
-/* Move rax into the 1st/2nd integer-argument register per target ABI.
-   SysV (Linux/macOS): arg1=rdi, arg2=rsi.  Microsoft x64 (Windows): arg1=rcx, arg2=rdx.
-   Every call site that hands scalar args to a runtime helper (__ys_print_str,
-   __ys_print_int, __ys_exit, ...) MUST go through these, or the callee reads
-   garbage registers on Windows even though the exact same code "works" on Linux. */
 static void x_arg1_from_rax(void){
     if(g_target==TARGET_WINDOWS) emit3(0x48,0x89,0xc1); /* mov rcx,rax */
     else                         emit3(0x48,0x89,0xc7); /* mov rdi,rax */
@@ -371,14 +272,6 @@ static int sym_find(const char *name){
     return -1;
 }
 
-/*  v2.42: native struct layouts (compile-time only — no runtime type
-    info exists in this backend, so field offsets are resolved entirely
-    while compiling, the same way struct literals resolve field *names*
-    to positions in the interpreter's Val.field_names at eval time, just
-    one stage earlier here). Registered from top-level `struct Name {..}`
-    declarations before any function body is compiled (see the new scan
-    added in ys_compile below) so a struct can be used by any function
-    in the file regardless of declaration order relative to that use. */
 #define NSTRUCT_MAX 32
 typedef struct { char name[32]; char fields[8][32]; int nfields; } NStructDef;
 static NStructDef nstruct_defs[NSTRUCT_MAX];
@@ -394,13 +287,7 @@ static void nstruct_register(Node *n){
     if(n_nstruct_defs>=NSTRUCT_MAX) return;
     if(nstruct_find(n->name)) return; /* already registered */
     NStructDef *d=&nstruct_defs[n_nstruct_defs++];
-    /* manual clamp-and-copy, same idiom already used elsewhere in this
-       file (see the len>63 clamps above) — strncpy triggered
-       -Wstringop-truncation and snprintf triggered -Wformat-truncation
-       in its place; both warnings are gcc reasoning about the general
-       case (it can't see the source is always null-terminated shorter
-       than 64 by construction), not a real bug either way, but a
-       hand-rolled bounded copy sidesteps both cleanly. */
+   
     int nlen=(int)strlen(n->name); if(nlen>31) nlen=31;
     memcpy(d->name,n->name,nlen); d->name[nlen]=0;
     d->nfields=n->stmtc<8?n->stmtc:8;
@@ -416,54 +303,19 @@ typedef struct {
     char name[64];
     int  rbp_off;
     int  is_float;
-    /* v2.42: struct-typed locals. is_struct set means rbp_off is the
-       offset of *field 0*; field i lives at rbp_off - i*8 (see
-       local_alloc_struct below for why fields land in that order).
-       field_is_float mirrors is_float but per field, since a struct's
-       fields aren't all necessarily the same runtime representation. */
+   
     int  is_struct;
     char struct_type[32];
     int  field_is_float[8];
-    /* v2.44: is_ref means this is a struct-typed *parameter* — the
-       local holds one 8-byte pointer (into the *caller's* stack frame)
-       rather than the struct's fields themselves, so field access has
-       to go through that pointer at runtime instead of reading
-       rbp_off-relative slots directly the way a plain struct local
-       (v2.42) or a struct return's destination (v2.43) does. rbp_off
-       here is where the incoming pointer itself is spilled, not a
-       field offset. */
+   
     int  is_ref;
-    /* v2.45: fixed-size native arrays. is_array set means rbp_off is
-       element 0's offset and element i lives at rbp_off - i*8 — same
-       downward-from-element-0 layout v2.42/v2.43/v2.44 already settled
-       on for struct fields, reused here rather than reinvented, and
-       for the same reason: it's just how local_alloc-style stack
-       growth naturally falls out (see local_alloc_array below). Fixed
-       size only, decided at compile time from the literal's own
-       element count — no y.push/growth support, since that would need
-       real heap allocation this backend doesn't have yet (a bigger,
-       separate undertaking, not attempted here). */
+   
     int  is_array;
     int  arr_nelems;
-    /* v2.46: an array whose elements were each an *existing struct
-       local* at the literal site (`let arr = [p, q]` where p, q are
-       already Point{...} locals) stores each element as a pointer to
-       that struct, same as a struct-typed parameter (Local.is_ref)
-       does — see compile_array_lit_into for how this gets set. Lets
-       `arr[i].field` resolve field offsets the same way a struct
-       parameter's fields already do. An array mixing struct and
-       non-struct elements, or whose elements are inline struct
-       literals rather than existing locals, isn't supported — see
-       compile_array_lit_into's own comment for the exact narrow rule. */
+   
     int  arr_is_struct_ptr;
     char arr_struct_type[32];
-    /* v2.47: same idea as arr_is_struct_ptr, for `let arr = [a, b]`
-       where a, b are themselves *array* locals — each element stores
-       a pointer to the inner array instead of a scalar, enabling
-       exactly two levels of arr[i][j] (the inner array's own elements
-       are read/written as plain scalars; a third level, arr[i][j][k],
-       isn't attempted — see the ND_INDEX case's comment for why two
-       levels was the chosen scope). */
+   
     int  arr_is_array_ptr;
 } Local;
 static Local locals[LOCAL_MAX];
@@ -488,31 +340,13 @@ static int local_alloc(const char *name){
     stack_size+=8;
     locals[nlocals].rbp_off=-stack_size;
     locals[nlocals].is_struct=0;
-    locals[nlocals].is_ref=0; /* v2.44: locals[] is one fixed-size
-        global array reused across every function compiled in the
-        file (cleared by resetting nlocals, not by zeroing the array),
-        so every field a struct-typed local relies on has to be set
-        explicitly on allocation rather than assumed zero from a
-        previous function's leftover entry — is_ref is new this
-        version, so setting it here from the start, rather than
-        adding it in a later fix, avoids exactly the kind of stale-
-        flag bug local_alloc_struct below already had to guard
-        against for its own fields (is_struct, is_float, etc.). */
-    locals[nlocals].is_array=0; /* v2.45: same stale-flag reasoning */
+    locals[nlocals].is_ref=0;
+    locals[nlocals].is_array=0;
     strncpy(locals[nlocals].name,name,63);
     nlocals++;
     return -stack_size;
 }
 
-/* v2.42: reserve nfields contiguous 8-byte slots for a struct-typed
-   local. Slots are reserved in field order (field 0 first), so field 0
-   ends up at the *least* negative rbp offset of the block and each
-   later field is 8 bytes deeper (more negative) than the one before
-   it — i.e. field i's offset is always (field 0's offset) - i*8,
-   regardless of how many other locals come before or after this one.
-   Returns the existing Local* unchanged if this name was already
-   allocated as this same struct type (so re-entering the same `let`
-   in a loop body, or a plain re-read, doesn't reserve stack twice). */
 static Local *local_alloc_struct(const char *name, const char *struct_type){
     Local *existing=local_find(name);
     if(existing && existing->is_struct && !existing->is_ref && strcmp(existing->struct_type,struct_type)==0)
@@ -522,25 +356,7 @@ static Local *local_alloc_struct(const char *name, const char *struct_type){
     if(nfields<1) nfields=1; /* degrade to a single word rather than 0 bytes */
     int field0_off=0;
     for(int i=0;i<nfields;i++){ stack_size+=8; if(i==0) field0_off=-stack_size; }
-    /* v2.45 fix: a same-named local that exists but didn't match above
-       (reassigning `p` from one struct type to a *different* one) must
-       reuse the SAME Local* slot, not append a new entry under
-       nlocals++ — local_find/local_get return the first name match by
-       linear scan, so a second same-named entry would just become
-       permanently unreachable dead weight while every later lookup of
-       `p` kept resolving to the stale first entry. Caught by testing
-       array reassignment to a different element count (the same
-       append-on-mismatch bug, just easier to trigger there since
-       local_alloc_array's reuse condition checks element count, which
-       changes far more naturally during normal use than a struct's
-       type does) — a[0]/a[1] kept reading the pre-reassignment values
-       after `a = [100, 200]`. Fixed here too since the bug was
-       structurally identical, not specific to arrays. Never shrinks
-       stack_size on a mismatch (always reserves a fresh block above,
-       even when reusing the Local*) — slightly wasteful on repeated
-       reassignment to a growing/shrinking type/size, but simple and
-       correct, consistent with this backend's existing "frames only
-       grow, never reused mid-function" model everywhere else. */
+   
     Local *L = existing ? existing : &locals[nlocals++];
     strncpy(L->name,name,63); L->name[63]=0;
     L->rbp_off=field0_off;
@@ -553,12 +369,6 @@ static Local *local_alloc_struct(const char *name, const char *struct_type){
     return L;
 }
 
-/* v2.44: reserve one 8-byte slot for a struct-typed *parameter* — just
-   a pointer, not the struct's fields (see Local.is_ref's comment).
-   Always a fresh local_alloc() call, never reused across re-entry the
-   way local_alloc_struct's block is, because a parameter is bound
-   exactly once per call, at function entry — there's no loop-body
-   re-declaration case to guard against here. */
 static Local *local_alloc_struct_ref(const char *name, const char *struct_type){
     int off=local_alloc(name);
     Local *L=local_find(name);
@@ -571,17 +381,6 @@ static Local *local_alloc_struct_ref(const char *name, const char *struct_type){
     return L;
 }
 
-/* v2.45: reserve nelems contiguous 8-byte slots for a fixed-size
-   native array local — same reservation shape as local_alloc_struct
-   just above (element 0 first/least-negative, each later element 8
-   bytes deeper), minus the NStructDef lookup, since an array has no
-   named fields, just a count. Re-entering the same `let` (e.g. inside
-   a loop body) with the same element count reuses the existing block,
-   same as local_alloc_struct; a different element count reserves a
-   fresh block rather than trying to resize in place, since this
-   backend has no realloc-style move-and-copy machinery — matches how
-   this whole feature is scoped to fixed-size arrays only (no
-   y.push/growth) in the first place. */
 static Local *local_alloc_array(const char *name, int nelems){
     Local *existing=local_find(name);
     if(existing && existing->is_array && existing->arr_nelems==nelems)
@@ -589,13 +388,7 @@ static Local *local_alloc_array(const char *name, int nelems){
     if(nelems<1) nelems=1;
     int elem0_off=0;
     for(int i=0;i<nelems;i++){ stack_size+=8; if(i==0) elem0_off=-stack_size; }
-    /* v2.45 fix: see local_alloc_struct's matching comment just above
-       — reuse the existing same-named Local* on a size mismatch
-       instead of appending a new, permanently-unreachable entry. This
-       was the actual bug this comment's sibling describes catching:
-       `a = [100, 200]` after `var a = [1, 2, 3]` left a[0]/a[1] still
-       reading the old 3-element block's values, because local_find
-       kept resolving `a` to the original entry. */
+   
     Local *L = existing ? existing : &locals[nlocals++];
     strncpy(L->name,name,63); L->name[63]=0;
     L->rbp_off=elem0_off;
@@ -610,12 +403,6 @@ static Local *local_alloc_array(const char *name, int nelems){
     return L;
 }
 
-/* v2.42: resolve field_name to its byte offset within a struct-typed
-   Local. Returns 1 and sets out_off/out_is_float on success, 0 if
-   the field name doesn't exist on this struct (caller decides how to
-   fail — see ND_DOT/ND_ASSIGN below, both treat this as "compiles to
-   0" the same way an unresolved plain identifier already does
-   elsewhere in this file, rather than aborting the whole compile). */
 static int nstruct_field_offset(Local *L, const char *field_name, int *out_off, int *out_is_float){
     if(!L->is_struct) return 0;
     NStructDef *def=nstruct_find(L->struct_type);
@@ -630,25 +417,6 @@ static int nstruct_field_offset(Local *L, const char *field_name, int *out_off, 
     return 0;
 }
 
-/* v2.44: same field lookup, but for a struct-typed *parameter*
-   (Local.is_ref) — there's no rbp-relative slot per field to compute
-   (the local only holds one pointer, spilled at L->rbp_off), so this
-   returns the field's offset *relative to that pointer's target*
-   instead. The pointer holds the *caller's* field-0 address (from
-   local_alloc_struct: field 0 is the least-negative/highest-address
-   slot of the block, and field i sits at field0_off - i*8, i.e.
-   *lower* addresses as i increases — see that function's own comment).
-   So field i's address relative to the pointer is also -i*8, the same
-   downward direction, not +i*8 — this matches the sign-error lesson
-   from v2.43's return-value copy loop exactly, caught here by
-   reasoning it through against local_alloc_struct's actual layout
-   before running anything, rather than by a second field-1-comes-
-   back-wrong test failure. Struct-ref locals track no per-field
-   float-ness (field_is_float is only ever populated by a literal
-   write, which never happens to a pointed-to caller's struct from
-   inside the callee), so float fields read through a parameter don't
-   get float formatting right yet — a known, narrow limitation of this
-   pass, not attempted. */
 static int nstruct_field_ptr_offset(Local *L, const char *field_name, int *out_off){
     if(!L->is_struct || !L->is_ref) return 0;
     NStructDef *def=nstruct_find(L->struct_type);
@@ -659,11 +427,6 @@ static int nstruct_field_ptr_offset(Local *L, const char *field_name, int *out_o
     return 0;
 }
 
-/* v2.46: same field-offset lookup as nstruct_field_ptr_offset above,
-   but keyed by a struct type *name* rather than a Local — used for
-   arr[i].field, where the pointer being dereferenced comes from an
-   array element (Local.arr_struct_type), not from a struct-typed
-   local itself. */
 static int nstruct_field_offset_by_type(const char *struct_type, const char *field_name, int *out_off){
     NStructDef *def=nstruct_find(struct_type);
     if(!def) return 0;
@@ -673,18 +436,6 @@ static int nstruct_field_offset_by_type(const char *struct_type, const char *fie
     return 0;
 }
 
-/* v2.43: which native-compiled functions return a struct, and which
-   struct type. This is a Yolish-internal calling-convention choice,
-   not an attempt to match real System V struct-return register
-   classification (RAX:RDX for small structs, hidden pointer for large
-   ones) — nothing outside a native Yolish binary ever needs to
-   interoperate with one of these values directly (unlike the
-   dynlink-FFI case, which is why struct-crossing-the-FFI-boundary is
-   still explicitly out of scope), so there's no correctness reason to
-   match the real ABI and a real reason not to: it would mean splitting
-   codegen into a small-struct/large-struct case for no benefit here.
-   Every struct-returning function uses a hidden pointer (passed in
-   rdi, real params shifted to start at rsi) regardless of field count. */
 #define FN_STRUCT_MAX 32
 typedef struct { char fn_name[64]; char struct_type[32]; } FnStructReturn;
 static FnStructReturn fn_struct_returns[FN_STRUCT_MAX];
@@ -705,18 +456,6 @@ static void fn_struct_return_register(const char *fn_name, const char *struct_ty
     memcpy(r->struct_type,struct_type,l2); r->struct_type[l2]=0;
 }
 
-/* v2.44: which native-compiled functions take a struct-typed
-   *parameter*, at which position, and which struct type. Unlike return
-   types (inferred purely from the function's own body), a parameter
-   has no type annotation anywhere in Yolish source at all — the only
-   signal that a given parameter is meant to be a struct is that some
-   call site, somewhere in the file, actually passes one. So this table
-   is filled by scanning every *call site* in the program (see
-   scan_call_args_for_struct_params below), not by scanning each
-   function once in isolation. Passed by pointer at runtime either way
-   (see Local.is_ref) — "value" here just means the source-level
-   parameter name refers to the caller's fields, indirected through one
-   pointer register, not that this pass copies bytes on every call. */
 #define FN_PARAM_MAX 64
 #define SCAN_LOCAL_MAX 16
 typedef struct { char fn_name[64]; int param_idx; char struct_type[32]; } FnParamStruct;
@@ -740,15 +479,6 @@ static void fn_param_struct_register(const char *fn_name, int idx, const char *s
     memcpy(r->struct_type,struct_type,l2); r->struct_type[l2]=0;
 }
 
-/* Given a call node and the *caller's own* current name→struct-type
-   map (built the same way scan_infer_return_struct tracks one, just
-   inline here instead of shared, to keep each scan self-contained),
-   register any argument that's a plain identifier referring to a
-   currently-known struct local as that parameter position's type on
-   the callee. Deliberately narrow, matching every prior pass in this
-   feature: a struct literal passed directly as an argument (`f(Point{
-   x:1,y:2})`) isn't recognized — only passing an existing struct
-   local through is. */
 static void scan_call_args_for_struct_params(Node *call, char names[][64], char types[][32], int nlocal){
     if(!call || !call->name[0]) return;
     for(int ai=0; ai<call->argc && ai<4; ai++){
@@ -763,29 +493,6 @@ static void scan_call_args_for_struct_params(Node *call, char names[][64], char 
     }
 }
 
-/* v2.44: walk one function's top-level statements (same narrow, non-
-   recursive scope as scan_infer_return_struct — no descending into
-   if/while bodies) tracking its own local struct-type map, and feed
-   every call site found in a `let`/`var`/plain-assignment right-hand
-   side, a bare call statement, or a `return` expression to
-   scan_call_args_for_struct_params above. This has to see every
-   function's calls, not just one function in isolation — a struct
-   parameter is discovered from the *caller's* side, so the scan is
-   driven by walking callers, then recording what it learns against
-   the callee's name in the shared fn_param_structs table.
-   `fn` (the function being scanned) seeds the local map with its own
-   parameters wherever fn_param_struct_type already has an answer for
-   them — otherwise a *forwarding* function (`fn forward(p){
-   other(p) }`, called as `forward(some_struct)`) would never be
-   recognized as passing a struct to `other`, since `p` is a parameter,
-   not a `let`-tracked local, and nothing about forward's own body says
-   it's a struct. Combined with running this whole scan to a fixpoint
-   in ys_compile (see there) rather than a single pass, this lets
-   struct-ness propagate through an arbitrarily long forwarding chain
-   regardless of which order the functions happen to appear in the
-   file — caught by testing a two-hop forward(p){ print_forwarded(p) }
-   case specifically, which came back wrong (0/0 instead of the real
-   values) under a single non-seeded pass. */
 static void scan_fn_body_for_param_structs(Node *fn){
     Node *body=fn?fn->body:NULL;
     if(!body) return;
@@ -840,18 +547,6 @@ static void scan_fn_body_for_param_structs(Node *fn){
     }
 }
 
-/* v2.43: does this function's body return a struct, and which one?
-   A lightweight dry-run scan (no codegen) over the function's *top-
-   level* statements only — deliberately not descending into if/while
-   bodies, matching this pass's existing "start narrow" scoping — that
-   tracks a small local name→struct-type map as it walks `let`/`var`/
-   plain assignment statements, then checks whether any top-level
-   `return <ident>` refers to a name the map currently has as a struct.
-   This has to run as its own pass, before compiling any function body
-   for real, because a function can call a struct-returning function
-   that's declared later in the same file — the caller's codegen
-   (whether it treats the callee as struct-returning or not) needs the
-   answer before it compiles the call, not after. */
 static int scan_infer_return_struct(Node *body, char *out_type /* size 32 */){
     if(!body) return 0;
     char names[SCAN_LOCAL_MAX][64]; char types[SCAN_LOCAL_MAX][32]; int n=0;
@@ -909,16 +604,10 @@ static Target g_target=TARGET_LINUX;
 
 /*  forward declarations  */
 static void compile_node(Node *n);
-/* v2.44: defined after compile_expr (it's declared alongside the
-   other struct-call helpers, compile_struct_lit_into/
-   compile_struct_returning_call) but used from inside compile_expr's
-   own ND_CALL case, hence the forward declaration here. */
+
 static void compile_struct_arg_ptr(Local *AL);
 static void compile_block(Node *b);
-/* Defined in compiler_net.c (see the #include further down, after all
-   of this file's shared helpers it depends on) -- forward-declared
-   here because emit_helpers() below calls emit_net_helpers() before
-   that #include point is reached. */
+
 static void emit_net_helpers(void);
 static int compile_net_call(Node *n, const char *fn, int is_y_net, int is_y_http, int is_y_db);
 
@@ -963,11 +652,7 @@ static void x_mov_rax_mem(int off){
     if(off>=-128&&off<=127){ emit3(0x48,0x8b,0x45); emit1((uint8_t)(int8_t)off); }
     else { emit3(0x48,0x8b,0x85); emit_i32(off); }
 }
-/* v2.43: two helpers for struct-return codegen — r10 is used as a
-   scratch pointer register (never allocated to anything else in this
-   file, so nothing to save/restore around it) that holds the caller's
-   hidden destination address while a callee copies its return struct's
-   fields into it field by field. */
+
 /* mov r10, [rbp+off] */
 static void x_mov_r10_mem(int off){
     if(off>=-128&&off<=127){ emit4(0x4c,0x8b,0x55,(uint8_t)(int8_t)off); }
@@ -978,57 +663,26 @@ static void x_mov_r10off_rax(int off){
     if(off>=-128&&off<=127){ emit3(0x49,0x89,0x42); emit1((uint8_t)(int8_t)off); }
     else { emit3(0x49,0x89,0x82); emit_i32(off); }
 }
-/* v2.44: mov rax, [r10+off] — the read counterpart, needed for struct-
-   typed *parameters* (a caller-owned struct, accessed by pointer, as
-   opposed to v2.42/v2.43's directly-owned struct locals/return
-   destinations, which only ever needed the write direction above). */
+
 static void x_mov_rax_r10off(int off){
     if(off>=-128&&off<=127){ emit4(0x49,0x8b,0x42,(uint8_t)(int8_t)off); }
     else { emit3(0x49,0x8b,0x82); emit_i32(off); }
 }
-/* v2.45: three more helpers for native array indexing — arr[i] needs
-   the element's address computed at *runtime* (i is an arbitrary
-   expression, not a compile-time-constant field name the way a
-   struct's field is), unlike every struct helper above which only
-   ever needed a fixed, compile-time-known offset. */
-/* lea r10, [rbp+off] — r10 = address of a local's block (element 0 for
-   an array, matching x_mov_r10_mem's disp encoding exactly, just LEA
-   instead of MOV since this computes an address, not a load). */
+
 static void x_lea_r10_mem(int off){
     if(off>=-128&&off<=127){ emit4(0x4c,0x8d,0x55,(uint8_t)(int8_t)off); }
     else { emit3(0x4c,0x8d,0x95); emit_i32(off); }
 }
-/* imul rax, rax, 8 — rax = index * 8 (scale a runtime index to a byte
-   offset; every element is one 8-byte word, matching every other
-   fixed-size-word assumption v2.42 onward already makes). */
+
 static void x_imul_rax_8(){ emit4(0x48,0x6b,0xc0,0x08); }
-/* sub r10, rax — r10 -= index*8, giving r10 = &element[i] given r10
-   already held &element[0] and elements lay out *downward* (element i
-   = element0 - i*8, the same direction v2.42/v2.43/v2.44 all use for
-   struct fields, so subtracting rather than adding here too — this
-   backend has already paid for that sign-error lesson twice on the
-   struct side; array indexing reuses the same direction on purpose,
-   not by accident). */
+
 static void x_sub_r10_rax(){ emit3(0x49,0x29,0xc2); }
-/* v2.46: mov r10, [r10+off] — follow a pointer already held in r10
-   (used for arr[i].field: r10 first holds &elem[i], which itself
-   holds a struct pointer per v2.46's array-of-struct-pointers
-   support, so this re-reads through it to get the actual struct
-   address before applying a field offset). */
+
 static void x_mov_r10_r10off(int off){
     if(off>=-128&&off<=127){ emit4(0x4d,0x8b,0x52,(uint8_t)(int8_t)off); }
     else { emit3(0x4d,0x8b,0x92); emit_i32(off); }
 }
-/* v2.47: push/pop r10 — needed because arr[i][j]'s inner index
-   expression (j) is compiled *after* r10 already holds the inner
-   array's address, and that index expression could itself be
-   anything, including another struct/array access that uses r10 as
-   scratch internally and would silently clobber it. Saving r10 across
-   that compile_expr call and restoring it afterward avoids relying on
-   "the index expression probably won't touch r10" — caught by
-   reasoning about it while writing the ND_INDEX nested case, not by a
-   failing test (a simple arr[i][j] with a plain variable or literal
-   index wouldn't have exercised this at all). */
+
 static void x_push_r10(){ emit2(0x41,0x52); }
 static void x_pop_r10(){ emit2(0x41,0x5a); }
 
@@ -1072,12 +726,6 @@ static int x_jge_rel32(){ emit2(0x0f,0x8d); int p=code_len; emit_i32(0); return 
 /* jle rel32 (signed less-or-equal) */
 static int x_jle_rel32(){ emit2(0x0f,0x8e); int p=code_len; emit_i32(0); return p; }
 
-/* Generic helpers for "reg64 <-> [rbp+disp8]" and "mov reg64,imm32" —
-   reg is the 3-bit x86 register code with NO REX extension needed:
-   rax=0 rcx=1 rdx=2 rbx=3 rsp=4 rbp=5 rsi=6 rdi=7. Restricting to these
-   eight keeps every encoding a plain 2-byte REX+opcode with no
-   REX.R/X/B extension bits to track, which is much less error-prone
-   for hand-written machine code than allowing r8-r15 here too. */
 static void x_mov_r64_rbpN(int reg, int8_t disp){
     emit2(0x48,0x8b); emit1((uint8_t)(0x45|(reg<<3))); emit1((uint8_t)disp);
 }
@@ -1094,15 +742,6 @@ static void x_mov_qword_rbpN_imm32(int8_t disp, int32_t imm){
     emit2(0x48,0xc7); emit1((uint8_t)(0x45|0)); emit1((uint8_t)disp); emit_i32(imm);
 }
 
-/* r10/r8-specific helpers — used for exactly one thing so far:
-   setsockopt's raw syscall ABI, where argument 4 goes in r10 (not rcx
-   — the syscall instruction clobbers rcx, so the kernel ABI uses r10
-   in its place) and argument 5 goes in r8. Not folded into the
-   generic reg-parameter helpers above since r8-r15 need a REX.R/B
-   extension bit the 0x45|(reg<<3) trick above doesn't account for;
-   easier to hand-write the two specific instructions actually needed
-   than to generalize the whole helper set for registers nothing else
-   here uses yet. */
 static void x_lea_r10_rbpN(int8_t disp){
     emit2(0x4c,0x8d); emit1(0x55); emit1((uint8_t)disp); /* lea r10,[rbp+disp8] */
 }
@@ -1125,12 +764,6 @@ static void x_lea_r10_rbpN32(int32_t disp){
     emit3(0x4c,0x8d,0x95); emit_i32(disp); /* lea r10,[rbp+disp32] */
 }
 
-/* 32-bit-displacement versions of the reg<->[rbp+disp] helpers above.
-   The int8_t-disp originals only reach +/-128 bytes of frame, which
-   the DNS resolver's buffers (resolv.conf read buffer + UDP response
-   buffer) blow through easily — these use disp32 (mod=10) unconditionally
-   so any offset in a large stack frame is addressable. reg is the same
-   0..7 plain-register encoding (no REX.R/X/B) as the disp8 versions. */
 static void x_mov_r64_rbpN32(int reg, int32_t disp){
     emit2(0x48,0x8b); emit1((uint8_t)(0x85|(reg<<3))); emit_i32(disp);
 }
@@ -1147,12 +780,6 @@ static void x_mov_byte_rbpN32_al(int32_t disp){
     emit1(0x88); emit1(0x85); emit_i32(disp); /* mov [rbp+disp32], al */
 }
 
-/* [rbx+idxreg] byte load/store helpers, idxreg in {0=rax,1=rcx,2=rdx}.
-   Used by the DNS resolver's "nameserver " string search and IPv4
-   octet-parsing loops, which repeatedly need mov al,[rbx+idx] /
-   mov [rbx+idx],dl with idx varying between rax/rcx/rdx across call
-   sites — hand-encoding the same SIB byte pattern each time invites
-   transcription mistakes, so it's centralized here instead. */
 static void x_mov_al_rbx_idx(int idxreg){
     emit1(0x8a); emit1(0x04); emit1((uint8_t)(0x03|(idxreg<<3)));
 }
@@ -1160,52 +787,24 @@ static void x_mov_rbx_idx_dl(int idxreg){
     emit1(0x88); emit1(0x14); emit1((uint8_t)(0x03|(idxreg<<3)));
 }
 
-/* mov dstreg, [basereg + idxreg*8] -- 8-byte indexed load (SIB,
-   scale=8), for walking pointer arrays like char** at runtime
-   (colvals[i]/colnames[i] in the SQLite query_print callback).
-   All three register args must be in {0..7} (rax..rdi, no REX.B/X/R
-   extension) -- idxreg may not be rsp(4), which x86-64 reserves to
-   mean "no index" in SIB encoding and can't actually address with. */
 static void x_mov_r64_idx8(int dstreg, int basereg, int idxreg){
     emit1(0x48); emit1(0x8b);
     emit1((uint8_t)(0x04 | (dstreg<<3)));
     emit1((uint8_t)(0xc0 | (idxreg<<3) | basereg));
 }
 
-/* cmp byte [basereg+idxreg*1], imm8 -- single-byte indexed compare,
-   scale=1 (unlike x_mov_r64_idx8's scale=8, since this walks raw
-   bytes for an inline strlen loop, not an array of 8-byte pointers).
-   Same register-range restriction as x_mov_r64_idx8 (0..7, idxreg
-   can't be rsp). */
 static void x_cmp_byte_idx1_imm8(int basereg, int idxreg, uint8_t imm){
     emit1(0x80); emit1(0x3c);
     emit1((uint8_t)((idxreg<<3)|basereg));
     emit1(imm);
 }
 
-/* movzx dstreg32, byte [basereg+idxreg*1] -- generic scale-1 indexed
-   byte load with zero-extension (unlike x_mov_r64_idx8's scale=8,
-   this is for walking a plain byte buffer one byte at a time, e.g.
-   the input bytes and hex-table lookups in native pg_connect's
-   runtime hex-encoding loop). Same register-range restriction as the
-   other SIB helpers (0..7, idxreg can't be rsp). */
 static void x_movzx_r32_idx1(int dstreg, int basereg, int idxreg){
     emit1(0x0f); emit1(0xb6);
     emit1((uint8_t)(0x04|(dstreg<<3)));
     emit1((uint8_t)((idxreg<<3)|basereg));
 }
 
-/* mov reg64, [rip+data_off]  /  mov [rip+data_off], reg64 -- generic
-   RIP-relative load/store against a data-section offset (unlike
-   x_lea_r64_codeaddr-style helpers, which only ever compute an
-   address as a VALUE, these actually read or write the 8 bytes
-   there). Used to treat a reserved data-section slot as a plain
-   "global variable" scratch location for values that need to
-   survive across many intermediate `call`s within one native
-   builtin's inline code -- simpler than threading a dedicated stack
-   frame through a long, multi-call sequence like native pg_connect's
-   auth loop. Safe because none of this native runtime is
-   thread-aware or reentrant to begin with. */
 static void x_mov_r64_from_data(int reg, int data_off){
     emit2(0x48,0x8b);
     emit1((uint8_t)((reg<<3)|0x05));
@@ -1219,13 +818,6 @@ static void x_mov_data_from_r64(int data_off, int reg){
     emit_i32(0);
 }
 
-/* lea rdx, [rip+label_code_off] -- like x_lea_arg1_data's RELOC_DATA
-   version, but the target is a CODE offset (a native function's own
-   starting address, e.g. a callback about to be handed to an
-   external library like sqlite3_exec) rather than a data offset.
-   Hardcoded to rdx since that's the only register this is currently
-   needed for (sqlite3_exec's 3rd argument); generalize to a reg
-   parameter if a second call site ever needs a different register. */
 static void x_lea_rdx_codeaddr(int label_code_off){
     emit3(0x48,0x8d,0x15);
     add_reloc(RELOC_CODEADDR,code_len,label_code_off);
@@ -1259,13 +851,8 @@ static int helper_print_nl_off   = -1;
 static int helper_exit_off       = -1;
 static int helper_print_float_off = -1;
 
-/* v1.1: per-local float tracking */
 static int g_last_float = 0;
-/* v2.43: set while compiling the body of a function that
-   scan_infer_return_struct found to return a struct — g_cur_fn_ret_ptr_off
-   is where that function's hidden return-pointer argument (rdi at
-   entry) got spilled to, so ND_RETURN can find it. Empty string /
-   0 respectively mean "not currently in a struct-returning function". */
+
 static char g_cur_fn_struct_ret_type[32] = {0};
 static int  g_cur_fn_struct_ret_ptr_off = 0;
 
@@ -1283,7 +870,6 @@ static void x_cvtsi2sd_xmm1_rcx(){ emit4(0xf2,0x48,0x0f,0x2a); emit1(0xc9); }
 static void x_cvtsi2sd_xmm1_rbx(){ emit4(0xf2,0x48,0x0f,0x2a); emit1(0xcb); }
 static void x_cvttsd2si_rax_xmm0(){ emit4(0xf2,0x48,0x0f,0x2c); emit1(0xc0); }
 static void x_cvttsd2si_rbx_xmm0(){ emit4(0xf2,0x48,0x0f,0x2c); emit1(0xd8); }
-
 
 /* SYS_write on Linux = 1, macOS = 0x2000004 */
 /* SYS_exit  on Linux = 60, macOS = 0x2000001 */
@@ -1356,7 +942,6 @@ static void emit_float_helper(void){
     emit4(0x48,0x83,0xc4,0x28); emit1(0x5b);
     x_mov_rsp_rbp(); x_pop_rbp(); x_ret();
 }
-
 
 static void emit_helpers(void){
     /*  print_str(rdi=buf, rsi=len)  */
@@ -1474,19 +1059,7 @@ static void emit_helpers(void){
         x_ret();
     }
 
-    /* ---- native TCP networking (Linux only — raw syscalls, no libc) ----
-       Both dotted-decimal IPv4 literals ("93.184.216.34") and hostname
-       literals ("example.com") are supported: __ys_net_connect handles
-       the former (parses the octets directly, no network round trip),
-       __ys_net_connect_host below handles the latter via a hand-written
-       UDP DNS client (v2.22 — no libc, no getaddrinfo, this backend
-       links nothing). The call site (search for "y.net.connect(ip_or_host"
-       further down) decides which one to emit based on the literal's
-       shape at compile time. See ROADMAP.md's v2.22 entry for how DNS
-       resolution works and what it was verified against.
-       macOS uses entirely different syscall numbers/ABI and isn't
-       covered here either; calling y.net.* when compiling for macOS
-       hits the "unresolved symbol" safety net, same as before. */
+   
     emit_net_helpers();
     emit_float_helper();
 }
@@ -1495,7 +1068,6 @@ static void emit_helpers(void){
 static int ystrlen(const char *s){ int n=0; while(s[n])n++; return n; }
 
 #include "compiler_net.c"
-
 
 /*  loop/branch label stack  */
 #define LABEL_MAX 64
@@ -1606,13 +1178,7 @@ static void compile_expr(Node *n){
     case ND_CALL:{
         /* handle builtins */
         const char *fn=n->name;
-        /* Is this call really y.NAMESPACE.method(...)? n->name is only
-           the trailing segment ("connect" for y.net.connect(...)), so
-           for method names generic enough to plausibly be a user
-           function (connect/send/recv/close, unlike e.g. println),
-           verify the receiver chain before treating it as a builtin —
-           otherwise a user's own `fn connect(...)` would get silently
-           hijacked. */
+       
         int is_y_net = n->left && n->left->kind==ND_DOT
             && strcmp(n->left->name,"net")==0
             && n->left->left && n->left->left->kind==ND_IDENT
@@ -1678,37 +1244,7 @@ static void compile_expr(Node *n){
             int p=x_call_unresolved(); add_call_patch(p,"__ys_exit");
             break;
         }
-        /* y.net.connect(ip_or_host, port) -> fd or -1
-           The address MUST be a string literal — the native backend has
-           no general runtime string type yet (only literals, the same
-           ceiling println/print already have), so a variable holding
-           an address string can't be passed through here. Arguments are
-           marshaled via push/pop rather than assuming evaluation order
-           leaves earlier registers untouched — robust regardless of
-           what compile_expr does internally.
-
-           Three address shapes, checked in this order:
-             1. IPv6 literal ("::1", "2001:db8::1") -- parsed by this
-                compiler's own portable parser at compile time
-                (parse_ipv6_literal) and handed straight to
-                __ys_net_connect6 as 16 raw bytes; no DNS involved. If
-                it looks IPv6-shaped (has a ':') but doesn't actually
-                parse, falls through to case 3 below
-                instead of a special error path -- building a query
-                containing colons that will just cleanly fail to resolve
-                at runtime, same philosophy as the final fallback.
-             2. Dotted-decimal IPv4 literal ("93.184.216.34") -- the
-                original fast path straight to __ys_net_connect, no DNS.
-             3. Anything else with a letter in it is a hostname: the DNS
-                query packet for it is built here at compile time
-                (build_dns_query — valid since the literal is fixed at
-                compile time either way) and handed to
-                __ys_net_connect_host, which resolves it over UDP at
-                runtime before connecting.
-           Linux only, matching every other y.net.* native symbol (see
-           the TARGET_LINUX guard these are defined under above) —
-           macOS/Windows have no native y.net.* support at all yet for
-           any shape of address. */
+       
         if(compile_net_call(n, fn, is_y_net, is_y_http, is_y_db)) break;
         char fn_call_name[68];
         if(strcmp(fn,"main")==0){ snprintf(fn_call_name,68,"__ys_main"); fn=fn_call_name; }
@@ -1725,10 +1261,7 @@ static void compile_expr(Node *n){
         if(nargs>4) nargs=4;
         /* push args in reverse then load */
         for(int i=first;i<n->argc&&i-first<4;i++){
-            /* v2.44: an argument this callee's signature (per the
-               scan_fn_body_for_param_structs pre-pass) expects as a
-               struct is passed by address, not by value — see
-               compile_struct_arg_ptr's own comment. */
+           
             const char *pst=fn_param_struct_type(n->name,i);
             Local *AL = (pst && n->args[i] && n->args[i]->kind==ND_IDENT) ? local_find(n->args[i]->name) : NULL;
             if(AL && AL->is_struct) compile_struct_arg_ptr(AL);
@@ -1744,20 +1277,12 @@ static void compile_expr(Node *n){
         break;
     }
     case ND_DOT:{
-        /* v2.42: struct field read (p.x). Only a plain local identifier
-           on the left is supported this pass — arr[i].field would need
-           native array indexing to exist first, which it doesn't (see
-           ROADMAP.md's v2.42 entry for the scope line on this); a
-           left side that isn't a struct-typed local falls through to
-           the same "compiles to 0" behavior an unresolved plain
-           identifier already gets elsewhere in this file, rather than
-           a hard compile error. */
+       
         g_last_float=0;
         if(n->left && n->left->kind==ND_IDENT){
             Local *L=local_find(n->left->name);
             if(L && L->is_struct && L->is_ref){
-                /* v2.44: struct parameter — indirect through the
-                   pointer spilled at L->rbp_off. */
+               
                 int off;
                 if(nstruct_field_ptr_offset(L,n->name,&off)){
                     x_mov_r10_mem(L->rbp_off);
@@ -1773,14 +1298,7 @@ static void compile_expr(Node *n){
                 }
             }
         }
-        /* v2.46: arr[i].field — the array-index case falls outside
-           the "n->left->kind==ND_IDENT" check above (n->left is itself
-           an ND_INDEX node here), so it needs its own branch rather
-           than extending that one. Only recognized when the array was
-           built as an array-of-struct-pointers (Local.arr_is_struct_ptr,
-           set by compile_array_lit_into) — an array of plain scalars
-           falls through to the same "compiles to 0" default every
-           other unresolved access in this file already gets. */
+       
         if(n->left && n->left->kind==ND_INDEX && n->left->left && n->left->left->kind==ND_IDENT){
             Local *AL=local_find(n->left->left->name);
             if(AL && AL->is_array && AL->arr_is_struct_ptr){
@@ -1800,15 +1318,7 @@ static void compile_expr(Node *n){
         break;
     }
     case ND_INDEX:{
-        /* v2.45: array index read (arr[i]), i an arbitrary runtime
-           expression. obj.field[i] still isn't attempted. A left side
-           that isn't an array-typed local, or an out-of-range index,
-           both fall through to the same "compiles to 0" behavior the
-           rest of this file already uses for an unresolved access,
-           rather than a hard compile error or a runtime bounds check
-           (this backend has neither the infrastructure nor, for a
-           first pass, the stated need for bounds-checked array
-           access — see ROADMAP.md's v2.45 entry). */
+       
         g_last_float=0;
         if(n->left && n->left->kind==ND_IDENT){
             Local *L=local_find(n->left->name);
@@ -1821,16 +1331,7 @@ static void compile_expr(Node *n){
                 break;
             }
         }
-        /* v2.47: arr[i][j] — exactly two levels, array-of-array-
-           pointers (Local.arr_is_array_ptr, set by
-           compile_array_lit_into) only; arr[i][j][k] isn't attempted.
-           n->left here is itself an ND_INDEX (arr[i]), whose own left
-           must be a plain array-local identifier — the inner index
-           chain isn't walked any deeper than that one extra level, a
-           deliberate scope line rather than a recursion depth this
-           code happens to fall short of: going further would need
-           arrays-of-arrays-of-arrays to exist as a concept at all,
-           which nothing in this feature line has built yet. */
+       
         if(n->left && n->left->kind==ND_INDEX && n->left->left && n->left->left->kind==ND_IDENT){
             Local *L=local_find(n->left->left->name);
             if(L && L->is_array && L->arr_is_array_ptr){
@@ -1857,16 +1358,6 @@ static void compile_expr(Node *n){
     }
 }
 
-/* v2.42: write a struct literal (Point{x: 1, y: 2}) directly into a
-   struct-typed local's stack slots, field by field, in the *struct
-   declaration's* field order (not necessarily the literal's — a
-   literal is allowed to list fields in any order, same as the
-   interpreter's ND_STRUCT_LIT/eval.c). A field the literal doesn't
-   mention is left at whatever was already in that stack slot (0 on
-   first entry into a fresh frame in practice, since this backend
-   never reuses a frame's raw memory for anything else beforehand) —
-   matching this pass's stack-block-per-local storage model, which has
-   no separate "uninitialized" representation to write instead. */
 static void compile_struct_lit_into(Node *lit, Local *L){
     NStructDef *def=nstruct_find(L->struct_type);
     if(!def) return;
@@ -1883,30 +1374,6 @@ static void compile_struct_lit_into(Node *lit, Local *L){
     }
 }
 
-/* v2.45: write an array literal ([1, 2, 3]) directly into an array-
-   typed local's stack slots, element by element. Element count/node
-   access mirrors eval.c's own ND_ARRAY handling exactly
-   (`nc = stmtc>0 ? stmtc : argc`, element i from stmts[i] or args[i])
-   — the parser apparently uses one or the other depending on which
-   literal syntax was used, so this has to check the same way eval.c
-   already does rather than assuming one is always populated.
-   v2.46 addition: if every element is a plain identifier referring to
-   an *existing* struct local (`let arr = [p, q]`), store each
-   element as a pointer to that struct instead of a scalar word — the
-   same compile_struct_arg_ptr helper v2.44 already built for passing
-   a struct to a function parameter, reused here rather than
-   duplicated — and record the array's element struct type on L so
-   `arr[i].field` can resolve it later. Narrow on purpose: this is
-   decided from the *first* element only (an array mixing struct and
-   non-struct elements, or whose struct elements are different struct
-   types, isn't validated or specially handled — later elements are
-   still written as struct pointers if the first one was, which is
-   wrong for a genuinely mixed array, but mixed-type arrays aren't a
-   case this pass claims to support in the first place); an inline
-   struct literal as an array element (`[Point{x:1,y:2}]`, as opposed
-   to an existing struct local) isn't recognized either, matching
-   every other "forward an existing local, not an inline literal"
-   restriction already established throughout this feature. */
 static void compile_array_lit_into(Node *lit, Local *L){
     int nc = (lit->stmtc > 0) ? lit->stmtc : lit->argc;
     if(nc>L->arr_nelems) nc=L->arr_nelems;
@@ -1918,9 +1385,7 @@ static void compile_array_lit_into(Node *lit, Local *L){
                 L->arr_is_struct_ptr=1;
                 strncpy(L->arr_struct_type,AL0->struct_type,31); L->arr_struct_type[31]=0;
             } else if(AL0 && AL0->is_array){
-                /* v2.47: `let arr = [a, b]` where a, b are themselves
-                   array locals — same "decide from the first element"
-                   rule as the struct-pointer case above. */
+               
                 L->arr_is_array_ptr=1;
             }
         }
@@ -1946,15 +1411,6 @@ static void compile_array_lit_into(Node *lit, Local *L){
     }
 }
 
-/* v2.44: put the *address* of a struct-typed argument in rax, for a
-   call site passing it to a parameter the fn_param_struct_type scan
-   found to be a struct. If AL is a directly-owned struct local
-   (v2.42's local_alloc_struct), that's a fresh lea of its block's
-   base. If AL is itself a struct *parameter* being forwarded to
-   another call (AL->is_ref), the local already holds a pointer —
-   passing it on means loading that pointer's value, not lea'ing the
-   local's own slot (which would take the address of the pointer
-   variable, not the struct it points to). */
 static void compile_struct_arg_ptr(Local *AL){
     if(AL->is_ref){
         x_mov_rax_mem(AL->rbp_off);
@@ -1967,19 +1423,6 @@ static void compile_struct_arg_ptr(Local *AL){
     }
 }
 
-/* v2.43: call a struct-returning function, writing its result directly
-   into destL's slots rather than through rax — see fn_struct_returns'
-   comment for why this uses a Yolish-only hidden-pointer convention
-   for every struct-returning call rather than real SysV classification.
-   Args are pushed then popped in reverse, same pattern the plain
-   ND_CALL user-function path already uses, so evaluating one arg can't
-   clobber a register another arg's value is sitting in. Capped at 3
-   real arguments (rsi/rdx/rcx) since rdi is reserved for the hidden
-   pointer — one fewer than a normal function gets, documented in
-   ROADMAP.md's v2.43 entry, not silently different from plain calls.
-   v2.44 addition: an argument the callee expects as a struct (per
-   fn_param_struct_type) is passed by address via compile_struct_arg_ptr
-   instead of compile_expr, same as the plain-call path below. */
 static void compile_struct_returning_call(Node *call, Local *destL){
     static const uint8_t arg_regs[][3]={
         {0x48,0x89,0xc6}, /* mov rsi,rax */
@@ -2010,29 +1453,20 @@ static void compile_node(Node *n){
     switch(n->kind){
     case ND_LET:
     case ND_VAR:{
-        /* v2.42: `let p = Point{x: 1, y: 2}` — the right side is a
-           struct literal, so it doesn't go through compile_expr/rax
-           at all (a struct doesn't fit in one register); allocate the
-           struct-typed local's whole block up front and write every
-           field straight into its own slot instead. */
+       
         if(n->right && n->right->kind==ND_STRUCT_LIT){
             Local *L=local_alloc_struct(n->name, n->right->name);
             compile_struct_lit_into(n->right, L);
             break;
         }
-        /* v2.45: `let arr = [1, 2, 3]` — same idea as the struct
-           literal case just above, fixed-size and stack-allocated
-           rather than going through compile_expr/rax. */
+       
         if(n->right && n->right->kind==ND_ARRAY){
             int nc = (n->right->stmtc > 0) ? n->right->stmtc : n->right->argc;
             Local *L=local_alloc_array(n->name, nc);
             compile_array_lit_into(n->right, L);
             break;
         }
-        /* v2.43: `let q = make_point(1, 2)` where make_point is a
-           known struct-returning function — same idea, but the
-           source of the fields is the callee's own hidden-pointer
-           write rather than a literal compiled locally. */
+       
         if(n->right && n->right->kind==ND_CALL){
             const char *rt=fn_returns_struct(n->right->name);
             if(rt){
@@ -2050,11 +1484,7 @@ static void compile_node(Node *n){
         /* target name is in n->left->name (parser stores ident as left child) */
         const char *aname = (n->name[0]) ? n->name
                           : (n->left && n->left->name[0]) ? n->left->name : "";
-        /* v2.46: arr[i].field = v — field write through an array-of-
-           struct-pointers element. Checked before the plain obj.field
-           branch below, since n->left->left is an ND_INDEX node here,
-           not an ND_IDENT — this is a genuinely different shape, not
-           an extension of that branch's existing ND_IDENT check. */
+       
         if(n->left && n->left->kind==ND_DOT && n->left->left && n->left->left->kind==ND_INDEX
            && n->left->left->left && n->left->left->left->kind==ND_IDENT){
             Local *AL=local_find(n->left->left->left->name);
@@ -2074,14 +1504,11 @@ static void compile_node(Node *n){
                 break;
             }
         }
-        /* v2.42: obj.field = v — field write on a struct-typed local.
-           Only a plain local identifier on the left of the dot is
-           supported this pass, same limitation as ND_DOT's read side
-           above (no native array indexing yet to support arr[i].field). */
+       
         if(n->left && n->left->kind==ND_DOT && n->left->left && n->left->left->kind==ND_IDENT){
             Local *L=local_find(n->left->left->name);
             if(L && L->is_struct && L->is_ref){
-                /* v2.44: field write through a struct parameter. */
+               
                 int off;
                 if(nstruct_field_ptr_offset(L,n->left->name,&off)){
                     compile_expr(n->right);
@@ -2105,13 +1532,7 @@ static void compile_node(Node *n){
                 break;
             }
         }
-        /* v2.47: arr[i][j] = v — array-of-array-pointers write, same
-           exactly-two-levels scope as the ND_INDEX read case, and the
-           same r10-clobber precaution (save/restore across compiling
-           the inner index, since it could itself touch r10). Checked
-           before the single-level branch right below, since
-           n->left->left is itself an ND_INDEX here, not an ND_IDENT —
-           a different shape, not an extension of that branch. */
+       
         if(n->left && n->left->kind==ND_INDEX && n->left->left && n->left->left->kind==ND_INDEX
            && n->left->left->left && n->left->left->left->kind==ND_IDENT){
             Local *L=local_find(n->left->left->left->name);
@@ -2133,10 +1554,7 @@ static void compile_node(Node *n){
                 break;
             }
         }
-        /* v2.45: arr[i] = v — array index write, same plain-local-only
-           scope as every struct branch above (n->left->left must be a
-           direct ND_IDENT referring to an array local; obj.field[i]
-           isn't attempted this pass). */
+       
         if(n->left && n->left->kind==ND_INDEX && n->left->left && n->left->left->kind==ND_IDENT){
             Local *L=local_find(n->left->left->name);
             if(L && L->is_array){
@@ -2151,27 +1569,20 @@ static void compile_node(Node *n){
                 break;
             }
         }
-        /* v2.42: `p = Point{...}` — reassigning a whole struct-typed
-           local to a fresh literal. Same direct field-by-field write
-           as ND_LET/ND_VAR above, reusing the existing block if `p`
-           is already this struct type rather than growing the frame
-           again (see local_alloc_struct). */
+       
         if(n->right && n->right->kind==ND_STRUCT_LIT){
             Local *L=local_alloc_struct(aname, n->right->name);
             compile_struct_lit_into(n->right, L);
             break;
         }
-        /* v2.45: `arr = [1, 2, 3]` — reassigning a whole array-typed
-           local to a fresh literal, same pattern as the struct case
-           just above. */
+       
         if(n->right && n->right->kind==ND_ARRAY){
             int nc = (n->right->stmtc > 0) ? n->right->stmtc : n->right->argc;
             Local *L=local_alloc_array(aname, nc);
             compile_array_lit_into(n->right, L);
             break;
         }
-        /* v2.43: `p = make_point(1, 2)` — same struct-returning-call
-           path ND_LET/ND_VAR use above. */
+       
         if(n->right && n->right->kind==ND_CALL){
             const char *rt=fn_returns_struct(n->right->name);
             if(rt){
@@ -2186,21 +1597,10 @@ static void compile_node(Node *n){
         x_mov_mem_rax(off); break;
     }
     case ND_STRUCT:
-        /* v2.42: declarations are registered into nstruct_defs by the
-           dedicated scan in ys_compile, before any function body is
-           compiled — nothing left to emit here. */
+       
         break;
     case ND_RETURN:{
-        /* v2.43: `return p` inside a function scan_infer_return_struct
-           already determined returns a struct — copy p's fields into
-           the caller's hidden destination (held in r10, loaded from
-           where the hidden pointer arg was spilled at function entry)
-           instead of trying to fit a whole struct through rax. Falls
-           through to the plain scalar path below for anything that
-           doesn't match (returning a non-struct expression from a
-           struct-returning function isn't meaningful Yolish and isn't
-           specially handled — same "compiles to something rather than
-           erroring" posture the rest of this pass already takes). */
+       
         if(g_cur_fn_struct_ret_type[0] && n->right && n->right->kind==ND_IDENT){
             Local *L=local_find(n->right->name);
             if(L && L->is_struct && strcmp(L->struct_type,g_cur_fn_struct_ret_type)==0){
@@ -2208,15 +1608,7 @@ static void compile_node(Node *n){
                 if(def){
                     x_mov_r10_mem(g_cur_fn_struct_ret_ptr_off);
                     for(int fi=0; fi<def->nfields; fi++){
-                        /* fields lay out *downward* from field 0 (see
-                           local_alloc_struct: field i = base - i*8),
-                           and r10 holds field 0's own address — so
-                           field i's address relative to r10 is -i*8,
-                           not +i*8. First version of this loop used
-                           +fi*8 and wrote field 1 back on top of field
-                           0's slot (and field 0 one slot past the end)
-                           — caught immediately by testing: q.x came
-                           back right, q.y came back as 0 every time. */
+                       
                         x_mov_rax_mem(L->rbp_off - fi*8);
                         x_mov_r10off_rax(-fi*8);
                     }
@@ -2281,9 +1673,7 @@ static void compile_node(Node *n){
             x_mov_rax_mem(hi_off);             /* rax = hi */
             x_cmp_rax_rcx();                   /* cmp hi, i  → flags: hi-i */
             /* jle exit  (i >= hi → hi <= i → hi-i <= 0) */
-            /* We want: exit when i >= hi  ←→  hi <= i  ←→  hi - i <= 0
-               cmp hi,i sets flags for hi-i:
-               hi<=i means hi-i<=0: SF=OF (for <=), so JLE = 0x8e */
+           
             emit2(0x0f,0x8e); int jle=code_len; emit_i32(0); /* jle exit */
 
             continue_stack[cstack_top++] = loop_top;
@@ -2336,14 +1726,7 @@ static void compile_node(Node *n){
         x_push_rbp(); x_mov_rbp_rsp();
         int sub_patch=code_len;
         emit3(0x48,0x81,0xec); emit_i32(0); /* sub rsp, frame — patched later */
-        /* v2.43: is this a function scan_infer_return_struct found to
-           return a struct? If so, rdi at entry is the caller's hidden
-           destination pointer, not this function's first real
-           parameter — spill it immediately to its own local slot (so
-           ND_RETURN can find it later; nothing here tries to keep it
-           in a register across the whole function body, since this
-           compiler doesn't track register liveness across statements)
-           and shift real parameters to start at rsi instead of rdi. */
+       
         const char *ret_struct_type=fn_returns_struct(n->name);
         if(ret_struct_type){
             g_cur_fn_struct_ret_ptr_off=local_alloc("__struct_ret_ptr__");
@@ -2355,29 +1738,9 @@ static void compile_node(Node *n){
         /* ModRM bytes for mov [rbp+disp8], rdi/rsi/rdx/rcx */
         {
             static const uint8_t modrm[]={0x7d,0x75,0x55,0x4d};
-            /* v2.42 fix: a real, pre-existing bug, found while testing
-               struct support — parser.c's TK_FN case (see its own
-               comment: "parse parameter names into field_names[]")
-               stores parameter names in n->field_names[], the same
-               place eval.c's own function-call binding
-               (`env_def(fe,fd->field_names[i],arg)`) reads them from.
-               n->args is never populated for ND_FN at all — it's only
-               ever set on ND_CALL. Reading n->args[pi]->name here was
-               therefore always a NULL-pointer dereference in a
-               statically-linked binary the moment ANY native-compiled
-               function had one or more parameters — not a struct-
-               related bug, just never previously exercised, since
-               ROADMAP.md's own native-compiler examples/regression
-               notes don't mention compiling a plain user function with
-               parameters. Confirmed by reproducing the crash against
-               the pre-struct-work compiler too. */
+           
             if(ret_struct_type){
-                /* rdi is the hidden destination pointer here, not a
-                   real parameter — spill it to its own slot with a
-                   direct mov (not through the generic per-slot loop
-                   below, since that loop's index-to-register mapping
-                   is for real parameters only). Real params start at
-                   modrm[1] (rsi), capped at 3 (rsi,rdx,rcx). */
+               
                 if(g_cur_fn_struct_ret_ptr_off>=-128 && g_cur_fn_struct_ret_ptr_off<=127){
                     emit4(0x48,0x89,(uint8_t)(modrm[0]|0x40),(uint8_t)(int8_t)g_cur_fn_struct_ret_ptr_off);
                 } else {
@@ -2438,12 +1801,6 @@ static void compile_block(Node *b){
 
 /*  main entry  */
 
-/* resolve all call patches — returns the number of symbols that
-   could not be resolved (e.g. a builtin like y.net.connect that isn't
-   implemented for native compilation yet). Callers must NOT write out
-   an executable when this is nonzero — the code contains raw call
-   rel32 instructions still pointing at placeholder offset 0, which
-   would jump to garbage at runtime instead of failing to build. */
 static int resolve_calls(void){
     int nfail=0;
     for(int i=0;i<ncall_patches;i++){
@@ -2493,10 +1850,7 @@ extern int pe_write(const char *path,
 
 /*  win32 helpers (emitted when target=windows)  */
 static void emit_win32_helpers(void){
-    /* Windows calls: WriteFile, GetStdHandle, ExitProcess
-       We emit call-thru stubs using indirect calls through IAT.
-       At link time the IAT RVAs are fixed up.
-       We use a simple approach: mov rax, [rip+iat_slot]; call rax */
+   
 
     /* __ys_print_str(rcx=buf, rdx=len) */
     sym_define("__ys_print_str", code_len);
@@ -2517,10 +1871,7 @@ static void emit_win32_helpers(void){
     emit3(0x4c,0x8b,0x45); emit1(0xe8); /* mov r8,[rbp-24] (len) */
     /* r9 = &written = rsp+0x28 */
     emit4(0x4c,0x8d,0x4c,0x24); emit1(0x28);
-    /* [rsp+32] = NULL (must zero the FULL 8-byte pointer slot — a 32-bit
-       write here only clears the low half, leaving the upper 4 bytes as
-       whatever garbage was already on the stack, so lpOverlapped ends up
-       being a bogus non-NULL pointer and WriteFile silently fails) */
+   
     emit4(0x48,0xc7,0x44,0x24); emit1(0x20); emit_i32(0);
     add_import_call(1); /* call [rip+WriteFile_IAT] */
     x_mov_rsp_rbp(); x_pop_rbp(); x_ret();
@@ -2577,15 +1928,7 @@ static void emit_win32_helpers(void){
     add_import_call(2); /* call [rip+ExitProcess_IAT] */
     x_ret();
 
-    /* __ys_win_maybe_pause(): if this process is the ONLY one attached to
-       its console, that console was auto-created by Explorer because the
-       .exe was double-clicked (rather than inherited from an existing
-       cmd.exe) — in that case Windows destroys the window the instant the
-       process exits, so any printed output disappears before it can be
-       read. Detect this with GetConsoleProcessList() (returns 1 if we're
-       the sole owner) and, only then, prompt + wait for Enter. When
-       launched from an existing terminal, GetConsoleProcessList() returns
-       >1 and we skip straight through — no extra keypress needed there. */
+   
     sym_define("__ys_win_maybe_pause", code_len);
     x_push_rbp(); x_mov_rbp_rsp();
     x_sub_rsp_i8(0x60); /* 32 shadow + pid buf(8) + read buf/count locals */
@@ -2611,9 +1954,7 @@ static void emit_win32_helpers(void){
     emit3(0x48,0xc7,0xc1); emit_i32(-10); /* mov rcx,-10 */
     add_import_call(0);                   /* call [rip+GetStdHandle_IAT] */
 
-    /* ReadFile(handle, buf=[rbp-0x20], 1, &read=[rbp-0x30], NULL) —
-       a console handle in default (line-buffered) mode blocks until the
-       user presses Enter, which is exactly the wait we want. */
+   
     emit3(0x48,0x89,0xc1);                /* mov rcx,rax (handle) */
     emit3(0x48,0x8d,0x55); emit1(0xe0);   /* lea rdx,[rbp-0x20] (buf) */
     emit2(0x41,0xb8); emit_i32(1);        /* mov r8d,1 (nNumberOfBytesToRead) */
@@ -2639,25 +1980,14 @@ int ys_compile(Node *prog, Target target, const char *outfile){
     if(target==TARGET_WINDOWS) emit_win32_helpers();
     else emit_helpers();
 
-    /* v2.42: register struct declarations before anything else — a
-       function may use a struct declared later in the same file
-       (top-level declaration order shouldn't matter, same as it
-       doesn't for ND_FN below), so this has to be its own pass ahead
-       of the function-compiling pass, not folded into it. */
+   
     n_nstruct_defs=0;
     for(int i=0;i<prog->stmtc;i++){
         Node *n=prog->stmts[i];
         if(n && n->kind==ND_STRUCT) nstruct_register(n);
     }
 
-    /* v2.43: which functions return a struct, and which one — must run
-       after struct registration (needs nstruct_defs to make sense of
-       what a literal's type name refers to isn't actually required by
-       the scan itself, but keeping struct-related setup together
-       avoids ordering surprises) and before any function body compiles
-       for real, so a caller's codegen already knows whether a callee
-       returns a struct by the time it needs to compile a call to it,
-       regardless of which function is declared first in the file. */
+   
     n_fn_struct_returns=0;
     for(int i=0;i<prog->stmtc;i++){
         Node *n=prog->stmts[i];
@@ -2667,24 +1997,7 @@ int ys_compile(Node *prog, Target target, const char *outfile){
         }
     }
 
-    /* v2.44: struct-typed function *parameters* — discovered from call
-       sites (see scan_fn_body_for_param_structs' own comment for why),
-       so this has to walk every function's body looking for calls,
-       not just each function's own signature. Runs after the return-
-       type scan above (no ordering dependency between the two, but
-       keeping all of v2.42/v2.43/v2.44's struct-signature setup
-       together avoids surprises) and, like it, before any function
-       body compiles for real.
-       Run to a fixpoint (bounded at 8 rounds — generous headroom over
-       any forwarding chain a real program is likely to have, and
-       cheap to re-run since these are small top-level-only scans) so
-       struct-ness propagates through a forwarding chain — a function
-       that only passes its own struct parameter on to another call —
-       regardless of which order the functions are declared in the
-       file. A single pass isn't enough: scan_fn_body_for_param_structs
-       seeds each function's local map from what's *already* known
-       about its own parameters, so a chain of N forwarding hops needs
-       up to N passes before the last hop's parameter type is known. */
+   
     n_fn_param_structs=0;
     for(int round=0; round<8; round++){
         int before=n_fn_param_structs;
@@ -2727,9 +2040,7 @@ int ys_compile(Node *prog, Target target, const char *outfile){
         int pm=x_call_unresolved(); add_call_patch(pm,"__ys_main");
     }
 
-    /* On Windows, give double-click-launched consoles a chance to show
-       their output before the window disappears (see __ys_win_maybe_pause
-       for why this is skipped automatically when run from cmd.exe). */
+   
     if(target==TARGET_WINDOWS){
         int pp=x_call_unresolved(); add_call_patch(pp,"__ys_win_maybe_pause");
     }

@@ -111,7 +111,7 @@ flowchart LR
   let port = y.env.get("PORT") or 8080
   let file = y.fs.read("app.conf") or return "Default Configuration"
   ```
-- [ ] **Built-in High-Performance Micro HTTP Engine (`y.http`)**:
+- [x] **Built-in High-Performance Micro HTTP Engine (`y.http`)**:
   - Write complete web microservices in a single file without external dependencies:
   ```yolish
   y.http.serve(8080, fn(req) {

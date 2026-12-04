@@ -1,7 +1,4 @@
-/* 
-   bytecode.c  —  v2.0 (Bytecode VM)
-   Chunk: a dynamically-growing instruction stream + constant pool.
-*/
+
 
 #include "bytecode.h"
 #include <stdlib.h>
@@ -38,10 +35,6 @@ int chunk_add_const(Chunk *c, Val v){
     return c->kcount++;
 }
 
-/* Patches a previously-emitted u16 jump operand at `offset` so that it
-   jumps to `target` (both are byte offsets into c->code). The operand
-   is a signed 16-bit relative offset, computed from the position right
-   after the 2-byte operand itself. */
 void chunk_patch_jump(Chunk *c, int offset, int target){
     int rel = target - (offset + 2);
     c->code[offset]   = (unsigned char)((rel >> 8) & 0xFF);

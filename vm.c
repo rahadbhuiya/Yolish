@@ -1,10 +1,4 @@
-/* 
-   vm.c  —  v2.0 (Bytecode VM)
-   The actual stack-machine interpreter for Chunks produced by
-   bcompiler.c. Reuses Val, the GC, and every existing builtin from
-   eval.c (via call_builtin_public) — this file is purely about
-   executing opcodes fast, not about re-deriving language semantics.
-*/
+
 
 #include "vm.h"
 #include "bcompiler.h"
@@ -46,11 +40,6 @@ static int  global_count;
 
 static int  vm_had_runtime_error;
 
-/* v2.6: converts a thrown value into what the catch variable actually
-   gets bound to — mirrors eval.c's ND_THROW exactly: a struct passes
-   through unchanged, everything else becomes its string representation
-   (ints formatted as decimal, strings/errors passed through as-is,
-   anything else becomes the literal "err"). */
 static Val vm_thrown_to_catch_val(Val thrown){
     if(thrown.type==YS_STRUCT) return thrown;
     char buf[512];
@@ -102,10 +91,6 @@ static void global_define(const char *name, Val v){
     global_count++;
 }
 
-/* v2.6: lets eval.c's env_get() fall back to the VM's own global table
-   when a tree-walking closure (see call_closure_public) references a
-   name its own Env chain doesn't have — e.g. a top-level `fn`/`let`
-   compiled by the VM, which lives here, not in an Env. */
 Val *vm_global_lookup_public(const char *name){
     int g=global_find(name);
     return g>=0 ? &global_vals[g] : NULL;
@@ -241,13 +226,7 @@ static VMResult run(void){
                 const char *name=frame->chunk->constants[idx].sval;
                 int g=global_find(name);
                 if(g<0){
-                    /* v2.0: the AST interpreter prints a file:line:col
-                       "undefined 'x' — did you mean 'y'?" diagnostic
-                       with typo suggestion (see eval.c's lev_dist). This
-                       VM subset doesn't carry source position info into
-                       runtime yet, so it prints a plain message instead
-                       — still better than silently returning nil with
-                       no explanation. */
+                   
                     fprintf(stderr,"[ys vm] undefined '%s'\n",name);
                 }
                 vm_push(g>=0?global_vals[g]:make_nil());
@@ -281,13 +260,7 @@ static VMResult run(void){
                     vm_had_runtime_error=1; break;
                 }
                 if(callee.fn_env){
-                    /* Tree-walking closure (built by OP_MAKE_CLOSURE):
-                       fn_node is a real AST Node*, fn_env a real Env*
-                       with captures already bound. Dispatch through the
-                       same call path the AST interpreter itself uses,
-                       so this closure behaves identically whether
-                       called directly from VM-compiled code or handed
-                       to a builtin like y.map that invokes it itself. */
+                   
                     Node *fd=(Node*)callee.fn_node;
                     Env *ce=(Env*)callee.fn_env;
                     Val args[16];
@@ -366,10 +339,7 @@ static VMResult run(void){
             case OP_THROW: {
                 Val thrown=vm_pop();
                 if(try_depth<=0){
-                    /* Uncaught — matches the AST interpreter's own
-                       behavior exactly: g_throwing propagates all the
-                       way up with nothing left to catch it, and the
-                       program just silently stops right here. */
+                   
                     return VM_OK;
                 }
                 TryHandler th=try_handlers[--try_depth];
@@ -437,7 +407,7 @@ static VMResult run(void){
                 break;
             }
 
-            /*  struct opcodes (v2.0 Phase 2)  */
+           
             case OP_STRUCT_NEW: {
                 int nameidx = read_u16(frame);
                 int fcount  = frame->chunk->code[frame->ip++];
@@ -481,15 +451,7 @@ static VMResult run(void){
                 } else if(obj.type==YS_INT && obj.sval && fname
                           && obj.sval[0]=='e' && obj.sval[1]=='n' && obj.sval[2]=='u'
                           && obj.sval[3]=='m' && obj.sval[4]==':'){
-                    /* v2.6: EnumName.Variant — obj is the sentinel value
-                       registered for "EnumName" (see bcompiler.c's
-                       ND_ENUM), sval="enum:EnumName". Reconstruct the
-                       qualified name and look it up, exactly like
-                       eval.c's own ND_DOT enum handling. Only checks the
-                       VM's global table, matching how enums are almost
-                       always declared at top level (see the note in
-                       ND_ENUM) — same scope limitation as match/try's
-                       hidden state for function-local declarations. */
+                   
                     char qname[128];
                     snprintf(qname,sizeof(qname),"%.60s.%.60s",&obj.sval[5],fname);
                     Val *found=vm_global_lookup_public(qname);
@@ -540,9 +502,7 @@ static VMResult run(void){
                             fprintf(stderr,"[ys vm] call stack overflow\n");
                             vm_had_runtime_error=1; break;
                         }
-                        /* Push the callee itself first, matching OP_CALL's
-                           stack shape, so OP_RETURN's "(slots - stack) - 1"
-                           rewind math stays correct uniformly. */
+                       
                         vm_push(global_vals[g]);
                         CallFrame *nf=&vm_frames[vm_frame_count++];
                         nf->chunk=&proto->chunk;

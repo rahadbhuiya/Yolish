@@ -7,7 +7,7 @@ static Node *parse_block(Lexer *l);
 static Node *parse_binop(Lexer *l, int min_prec);
 
 /* simple allocator using stack-like bump */
-/* v1.9: chunk-based node allocator — pointers never invalidated */
+
 #define NODE_CHUNK_SIZE 2048
 
 typedef struct NodeChunk {
@@ -31,11 +31,10 @@ static void pool_ensure(void){
 /* statement pointer pool — avoids static array re-entry bug */
 static Node *stmt_pool[8192];
 static int   stmt_pool_idx=0;
-/* v1.9: persistent array element pool — never reset by save/restore */
+
 #define ARR_ELEM_POOL 65536
 static Node *arr_elem_pool[ARR_ELEM_POOL];
 static int   arr_elem_idx = 0;
-
 
 static Node **alloc_stmts(int n){
     if(stmt_pool_idx+n>=8192) stmt_pool_idx=0; /* wrap-around safety */
@@ -53,10 +52,6 @@ static Node *alloc_node(NodeKind k){
     return n;
 }
 
-/* v2.4: heap-allocate a Node's sval from a (possibly non-null-terminated)
-   source span. Parse-time strings live for the lifetime of the process
-   (the AST is never freed mid-run), so a plain malloc is sufficient —
-   no GC tracking needed here, unlike runtime Val strings. */
 static void node_set_sval(Node *n, const char *src, int len){
     if(len<0) len=0;
     n->sval=(char*)malloc((size_t)len+1);
@@ -73,7 +68,7 @@ static Token eat(Lexer *l){
     return t;
 }
 static int check(Lexer *l, TokenKind k){ return l->cur.kind==k; }
-/* v1.4: human-readable token name */
+
 static const char *tok_name(TokenKind k){
     switch(k){
     case TK_EOF:      return "end of file";
@@ -155,8 +150,6 @@ static int match_tk(Lexer *l, TokenKind k){
     if(check(l,k)){eat(l);return 1;} return 0;
 }
 
-
-
 static Node *parse_primary(Lexer *l){
     Token t=cur(l);
     if(t.kind==TK_INT){   eat(l); Node*n=alloc_node(ND_INT);n->ival=t.ival;return n;}
@@ -165,7 +158,7 @@ static Node *parse_primary(Lexer *l){
         eat(l); Node*n=alloc_node(ND_BOOL);n->ival=t.ival;return n;}
     if(t.kind==TK_STR){
         Node*n=alloc_node(ND_STR);
-        /* v2.4: no length cap — string literals can be any size */
+       
         node_set_sval(n, t.start, t.len);
         eat(l);
         return n;
@@ -214,17 +207,7 @@ static Node *parse_primary(Lexer *l){
             sl->args=sl->arg_data; sl->argc=fc;
             n=sl; /* fall through to the postfix loop below */
         }
-        /* index/dot postfix chain: arr[i], obj.field, and any mix of
-           the two in any order/repetition — arr[i].field, obj.field[i],
-           arr[i][j], obj.a.b[i].c, etc. This used to be two separate
-           blocks (one for [ that returned immediately, one for . that
-           only looped over further dots) which meant anything mixing
-           the two silently parsed wrong instead of erroring — e.g.
-           arr[0].x parsed as just arr[0] with the trailing .x quietly
-           dropped, so `y.println(arr[0].x)` printed the whole struct
-           at arr[0] instead of its x field. One shared loop here
-           handles both postfix kinds uniformly, however they're mixed
-           or repeated. */
+       
         for(;;){
             if(check(l,TK_LBRACKET)){
                 eat(l);
@@ -265,15 +248,7 @@ static Node *parse_primary(Lexer *l){
             }
             break;
         }
-        /* trailing assignment (arr[i] = v, obj.field = v, arr[i].field = v,
-           ...) is intentionally NOT handled here anymore — it falls
-           through to parse_expr's generic ND_ASSIGN wrapping, which
-           checks n->left->kind (ND_IDENT/ND_INDEX/ND_DOT) at eval time
-           instead of the parser needing a separate dedicated node per
-           target shape. This is also what makes chained-then-assigned
-           targets (arr[i].field = v) work at all: a dedicated
-           early-return node per postfix kind can't compose the way a
-           shared loop plus a single generic assignment wrapper can. */
+       
         return n;
         return n;
     }
@@ -296,7 +271,7 @@ static Node *parse_primary(Lexer *l){
     if(t.kind==TK_LBRACKET){
         eat(l);
         Node *arr=alloc_node(ND_ARRAY);
-        /* v1.9: arr_elem_pool — persistent, never reset by string interp save/restore */
+       
         int _ae_base = arr_elem_idx;
         Node **elems = &arr_elem_pool[_ae_base]; int ec=0;
         if(_ae_base + 1024 < ARR_ELEM_POOL) arr_elem_idx += 1024; /* reserve space */
@@ -441,7 +416,6 @@ static Node *parse_expr(Lexer *l){
     return left;
 }
 
-
 static Node *parse_block(Lexer *l){
     expect(l,TK_LBRACE);
     Node *block=alloc_node(ND_BLOCK);
@@ -460,8 +434,6 @@ static Node *parse_block(Lexer *l){
     block->stmts=stmts; block->stmtc=cnt;
     return block;
 }
-
-
 
 static Node *parse_stmt(Lexer *l){
     Token t=cur(l);
@@ -526,7 +498,7 @@ static Node *parse_stmt(Lexer *l){
 
     /* struct Point { x, y } */
 
-    /* v2.1: test "description" { ... } */
+   
     if(t.kind==TK_TEST){
         eat(l);
         Node *n=alloc_node(ND_TEST);
@@ -540,7 +512,7 @@ static Node *parse_stmt(Lexer *l){
         n->body=parse_block(l);
         return n;
     }
-    /* v2.2: enum Foo { A  B  C } */
+   
     if(t.kind==TK_ENUM){
         eat(l);
         Node *n=alloc_node(ND_ENUM);
@@ -570,26 +542,7 @@ static Node *parse_stmt(Lexer *l){
         int nl=nm.len<63?nm.len:63;
         for(int i=0;i<nl;i++){n->name[i]=nm.start[i];} n->name[nl]=0;
         expect(l,TK_LBRACE);
-        /* v2.42 fix: this was `static Node *fields[16]` — a function-
-           local static array shared by EVERY struct declaration in
-           the file, not a fresh array per struct. n->stmts just
-           stores the pointer to it, so the first struct's n->stmts
-           silently pointed at whatever the *last-parsed* struct's
-           fields were by the time anything read it back, since
-           parsing finishes fully before any evaluation/compilation
-           begins. Two structs, `struct Point { x y }` then
-           `struct Size { w h }`, left Point->stmts reporting fields
-           "w","h" instead of "x","y" — confirmed directly during the
-           v2.42 native-struct-support work (which relies on the
-           declaration's own field order at compile time, since there's
-           no runtime type info in native binaries). Silent everywhere
-           else in the codebase because eval.c's struct-literal read
-           path (ND_DOT) resolves field names from the *literal's own*
-           per-node field_names array, not from the declaration, so it
-           never actually dereferenced the corrupted shared pointer.
-           Fixed with alloc_stmts(), the same heap-pool allocator
-           already used for enum variants a few lines above, so each
-           struct declaration gets its own independent storage. */
+       
         Node **fields=alloc_stmts(16); int fc=0;
         while(!check(l,TK_RBRACE)&&!check(l,TK_EOF)){
             while(check(l,TK_NL)||check(l,TK_COMMA)) eat(l);
@@ -612,17 +565,7 @@ static Node *parse_stmt(Lexer *l){
         /* annotation name into a temp buffer */
         char ann_name[32]; int al=ann.len<31?ann.len:31;
         for(int i=0;i<al;i++) { ann_name[i]=ann.start[i]; } ann_name[al]=0;
-        /* parse optional ("arg") or (name, name, ...) — the latter for
-           @cap(net.read, fs.write)-style dotted capability names, which
-           aren't quoted strings the way @intent/@audit's single arg is.
-           Multiple names get joined with ';' into the same ann_arg
-           buffer used for the single-string case, rather than adding a
-           whole new AST field just for this. Previously an identifier
-           argument here (like the bare `fs` in `fs.write`) matched
-           neither the TK_STR branch nor the immediate TK_RPAREN check,
-           so it was never consumed at all — leaving `fs.write)` sitting
-           on the token stream to be parsed as later garbage statements
-           instead of actually failing to parse the annotation. */
+       
         char ann_arg[64]; ann_arg[0]=0;
         if(check(l,TK_LPAREN)){
             eat(l);
@@ -869,7 +812,7 @@ Node *parse_program(Lexer *l){
     return prog;
 }
 /* Pool checkpoint for sub-parses (e.g. string interpolation) */
-/* v1.9: chunk allocator — save/restore just tracks stmt_pool for interp strings */
+
 static int pool_save_idx=0;
 static int stmt_pool_save_idx=0;
 void parser_pool_save(void){

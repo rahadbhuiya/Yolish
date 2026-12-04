@@ -1,7 +1,4 @@
-/*  checker.c  —  v2.1: ys check
- *  Static analysis pass — finds undefined variables, missing returns, etc.
- *  Runs without executing the program.
- */
+
 
 #include "yolish.h"
 #include <stdio.h>

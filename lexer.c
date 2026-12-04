@@ -1,12 +1,5 @@
 #include "yolish.h"
 
-
-/* v2.4: dynamic growable buffer shared by all string-literal lexing paths
-   (regular "...", raw r"...", and multiline `...`). Replaces three fixed
-   8192-byte static buffers, removing the source-literal length cap.
-   Safe to share a single buffer because the lexer only ever has one
-   string token "in flight" at a time — the parser copies Token.start
-   into the AST node (node_set_sval) before the next lex_next() call. */
 static char *s_growbuf = NULL;
 static int   s_growcap = 0;
 
@@ -67,7 +60,7 @@ Token lex_next(Lexer *l){
         while(*p<end && s[*p]!='\n') (*p)++;
     }
 
-    /* v1.4: record column AFTER skipping whitespace */
+   
     t.line   = l->line;
     t.column = (*p - l->line_start) + 1; /* 1-based */
 
@@ -79,7 +72,7 @@ Token lex_next(Lexer *l){
     if(s[*p]=='\n'){
         t.kind=TK_NL; t.len=1; (*p)++;
         l->line++;
-        l->line_start=*p;   /* v1.4: update line_start */
+        l->line_start=*p;  
         t.line=l->line;
         t.column=1;
         return t;
@@ -100,7 +93,7 @@ Token lex_next(Lexer *l){
     /* string: "..." */
     if(s[*p]=='"'){
         (*p)++;
-        /* v2.4: dynamic — grow as needed, no length cap */
+       
         int cap_guess = (end - *p) + 16;
         s_grow_ensure(cap_guess);
         int slen=0;
@@ -170,7 +163,7 @@ Token lex_next(Lexer *l){
         t=make_kw_or_ident(s+start,*p-start);
         t.start=s+start;
         t.line=l->line;
-        t.column=(start - l->line_start) + 1; /* v1.4 */
+        t.column=(start - l->line_start) + 1;
         return t;
     }
 
@@ -221,7 +214,7 @@ Token lex_next(Lexer *l){
 
 void lex_init(Lexer *l, const char *src, int len){
     l->src=src; l->pos=0; l->len=len;
-    l->line=1; l->column=1; l->line_start=0; /* v1.4 */
+    l->line=1; l->column=1; l->line_start=0;
     l->cur=lex_next(l);
 }
 
