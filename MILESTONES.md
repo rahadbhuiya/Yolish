@@ -94,7 +94,7 @@ flowchart LR
 ### Milestone 2: Key Language Features (v2.60)
 *Goal: Introduce unique features that solve the hardest pain points of other languages.*
 
-- [ ] **Lock-Free Concurrency: Actors & Channels (`spawn` & `chan`)**:
+- [x] **Lock-Free Concurrency: Actors & Channels (`spawn` & `chan`)**:
   - No `async/await` colored functions.
   - No mutex locks or race condition headaches.
   ```yolish
@@ -105,7 +105,7 @@ flowchart LR
   }
   let result = ch.recv()
   ```
-- [ ] **Ergonomic Safe Guarding (`val or fallback`)**:
+- [x] **Ergonomic Safe Guarding (`val or fallback`)**:
   - Eliminates verbose error boilerplate and null checks.
   ```yolish
   let port = y.env.get("PORT") or 8080

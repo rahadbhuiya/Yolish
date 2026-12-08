@@ -396,6 +396,15 @@ static Node *parse_binop(Lexer *l, int min_prec){
         int p=prec(cur(l).kind);
         if(p<=min_prec) break;
         Token op=eat(l);
+        if(op.kind==TK_OR && check(l,TK_RETURN)){
+            eat(l);
+            Node *rn=alloc_node(ND_RETURN);
+            if(!check(l,TK_NL)&&!check(l,TK_SEMICOLON)&&!check(l,TK_RBRACE)&&!check(l,TK_EOF))
+                rn->right=parse_expr(l);
+            Node *n=alloc_node(ND_BINOP);
+            n->op=op.kind; n->left=left; n->right=rn;
+            return n;
+        }
         Node *right=parse_binop(l,p);
         Node *n=alloc_node(ND_BINOP);
         n->op=op.kind; n->left=left; n->right=right;
@@ -509,6 +518,14 @@ static Node *parse_stmt(Lexer *l){
             node_set_sval(n, dt.start, dt.len);
         }
         /* test body block */
+        n->body=parse_block(l);
+        return n;
+    }
+
+    if(t.kind==TK_SPAWN){
+        eat(l);
+        Node *n=alloc_node(ND_SPAWN);
+        n->line=t.line; n->column=t.column;
         n->body=parse_block(l);
         return n;
     }

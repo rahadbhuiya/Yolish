@@ -33,6 +33,7 @@ static Token make_kw_or_ident(const char *s, int n){
     if(streq(s,n,"for"))     {t.kind=TK_FOR;      return t;}
     if(streq(s,n,"in"))      {t.kind=TK_IN;       return t;}
     if(streq(s,n,"return"))  {t.kind=TK_RETURN;   return t;}
+    if(streq(s,n,"spawn"))   {t.kind=TK_SPAWN;    return t;}
     if(streq(s,n,"struct"))  {t.kind=TK_STRUCT;   return t;}
     if(streq(s,n,"impl"))    {t.kind=TK_IMPL;     return t;}
     if(streq(s,n,"match"))   {t.kind=TK_MATCH;    return t;}

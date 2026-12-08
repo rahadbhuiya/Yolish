@@ -18,7 +18,7 @@ static char g_check_file[512];
 
 /* Known builtins / namespaces that are always available */
 static const char *k_builtins[] = {
-    "y","process","sys","gc","assert","assert_eq","assert_neq",
+    "y","chan","process","sys","gc","assert","assert_eq","assert_neq",
     "assert_true","assert_false","assert_nil",
     "println","print","true","false","nil",
     NULL
@@ -214,6 +214,7 @@ static void check_stmt(Node *n, CheckEnv *ce) {
         /* nothing to check statically */
         break;
     case ND_TEST:
+    case ND_SPAWN:
         /* register test name, check body */
         { CheckEnv inner=*ce;
           if(n->body) check_stmt(n->body,&inner); }

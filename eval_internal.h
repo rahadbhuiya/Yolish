@@ -22,12 +22,18 @@ extern long   gc_total_alloc;
 #define MAX_GRANTED_CAPS 64
 extern char g_granted_caps[MAX_GRANTED_CAPS][64];
 extern int g_granted_count;
-extern Val g_throw_val;
-extern int g_breaking;
-extern int g_continuing;
-extern int g_returning;
-extern Val g_return_val;
+extern _Thread_local Val g_throw_val;
+extern _Thread_local int g_breaking;
+extern _Thread_local int g_continuing;
+extern _Thread_local int g_returning;
+extern _Thread_local Val g_return_val;
 extern int envidx;
+
+void ys_eval_lock(void);
+void ys_eval_unlock(void);
+Val ys_chan_builtin(const char *name, Node **args, int argc, Env *env);
+Val ys_chan_method(Val obj, const char *method, Node **args, int argc, Env *env);
+void ys_spawn_block(Node *body, Env *parent_env);
 
 int strcmp_u(const char *a, const char *b);
 int cap_is_granted(const char *name);

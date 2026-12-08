@@ -2102,6 +2102,10 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
     }
 
    
+    if(strncmp(name,"chan.",5)==0 || strncmp(name,"y.chan.",7)==0){
+        return ys_chan_builtin(name, args, argc, env);
+    }
+
     if(strncmp(name,"y.http.",7)==0){
         return eval_http_builtin(name, args, argc, env);
     }

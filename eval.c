@@ -67,7 +67,7 @@ static void env_chunk_ensure(void){
 static char nmpool[512][32]; static int nmidx=0;
 
 /* forward declaration — defined later in this file */
-static Val g_return_val_fwd;
+static _Thread_local Val g_return_val_fwd;
 
 #define GC_MAGIC  0xBC1D5A4Eu  /* sentinel to detect managed pointers  */
 
@@ -83,19 +83,20 @@ Val *gc_alloc(int n){
     if(n<=0) n=1;
     GCNode *node=(GCNode*)calloc(1, sizeof(GCNode) + (size_t)n*sizeof(Val));
     if(!node){
-        /* fallback: untracked — won't be GC'd but won't crash */
         return (Val*)calloc(n, sizeof(Val));
     }
     node->magic  = GC_MAGIC;
     node->marked = 0;
-    node->birth  = gc_current_cycle;
     node->size   = n;
-    node->kind   = 0; /* Val* block */
+    node->kind   = 0;
+    ys_eval_lock();
+    node->birth  = gc_current_cycle;
     node->next   = gc_head;
     gc_head      = node;
     gc_alloc_count++;
     gc_total_alloc++;
-    return (Val*)(node + 1);   /* data starts right after the header */
+    ys_eval_unlock();
+    return (Val*)(node + 1);
 }
 
 char *gc_alloc_str(int len){
@@ -107,13 +108,15 @@ char *gc_alloc_str(int len){
     }
     node->magic  = GC_MAGIC;
     node->marked = 0;
-    node->birth  = gc_current_cycle;
     node->size   = len;
-    node->kind   = 1; /* raw bytes — leaf node, never recursively marked */
+    node->kind   = 1;
+    ys_eval_lock();
+    node->birth  = gc_current_cycle;
     node->next   = gc_head;
     gc_head      = node;
     gc_alloc_count++;
     gc_total_alloc++;
+    ys_eval_unlock();
     return (char*)(node + 1);
 }
 
@@ -176,7 +179,7 @@ static void gc_mark_roots(void){
         }
     }
     /* mark the pending return value */
-    { extern Val g_return_val_fwd; (void)g_return_val_fwd; } /* suppress unused */
+    (void)g_return_val_fwd;
     /* g_return_val is a static local declared later — skip here; envpool covers it */
 }
 
@@ -207,8 +210,10 @@ static void gc_sweep(void){
 
 /* Full collection: mark from roots + sweep */
 void gc_collect(void){
+    ys_eval_lock();
     gc_mark_roots();
     gc_sweep();
+    ys_eval_unlock();
 }
 
 /* Call at statement boundaries — only collects when threshold is hit */
@@ -219,15 +224,18 @@ static void gc_maybe(void){
 Val *alloc_arr(int n){ return gc_alloc(n); }
 Val *alloc_fld(int n){ return gc_alloc(n); }
 char (*alloc_nm(int n))[32]{
-    if(nmidx+n>=512) return nmpool;
-    char (*p)[32]=&nmpool[nmidx]; nmidx+=n; return p;
+    ys_eval_lock();
+    if(nmidx+n>=512){ ys_eval_unlock(); return nmpool; }
+    char (*p)[32]=&nmpool[nmidx]; nmidx+=n;
+    ys_eval_unlock();
+    return p;
 }
 
-/*  Environment  */
 Env *env_new(Env *parent){
+    ys_eval_lock();
     env_chunk_ensure();
     if(!env_chunk_head){
-        /* allocation failure fallback — should not happen in practice */
+        ys_eval_unlock();
         static Env emergency_env;
         emergency_env.count=0; emergency_env.cap=0;
         emergency_env.names=NULL; emergency_env.vals=NULL;
@@ -236,24 +244,35 @@ Env *env_new(Env *parent){
     }
     Env *e = &env_chunk_head->envs[env_chunk_head->used++];
     envidx++;
-   
     e->count=0; e->cap=0; e->names=NULL; e->vals=NULL; e->parent=parent;
+    ys_eval_unlock();
     return e;
 }
 
 void env_free(Env *e){ (void)e; }
 void env_restore(int saved){ (void)saved; }
 Val *env_get(Env *e,const char *name){
+    ys_eval_lock();
     for(;e;e=e->parent)
         for(int i=0;i<e->count;i++)
-            if(strcmp_u(e->names[i],name)==0) return &e->vals[i];
-   
+            if(strcmp_u(e->names[i],name)==0){
+                Val *res=&e->vals[i];
+                ys_eval_unlock();
+                return res;
+            }
+    ys_eval_unlock();
     return vm_global_lookup_public(name);
 }
 void env_set(Env *e,const char *name,Val v){
+    ys_eval_lock();
     for(Env *s=e;s;s=s->parent)
         for(int i=0;i<s->count;i++)
-            if(strcmp_u(s->names[i],name)==0){s->vals[i]=v;return;}
+            if(strcmp_u(s->names[i],name)==0){
+                s->vals[i]=v;
+                ys_eval_unlock();
+                return;
+            }
+    ys_eval_unlock();
     env_def(e,name,v);
 }
 
@@ -265,11 +284,13 @@ static void env_grow(Env *e){
     e->names = nn; e->vals = nv; e->cap = newcap;
 }
 void env_def(Env *e,const char *name,Val v){
+    ys_eval_lock();
     if(e->count>=e->cap) env_grow(e);
-    if(e->count>=e->cap) return; /* grow failed — drop silently, same as before */
+    if(e->count>=e->cap){ ys_eval_unlock(); return; }
     int n=0; while(name[n]&&n<63){e->names[e->count][n]=name[n];n++;}
     e->names[e->count][n]=0;
     e->vals[e->count++]=v;
+    ys_eval_unlock();
 }
 
 /*  Value constructors  */
@@ -403,10 +424,10 @@ Val eval_block(Node *b,Env *parent);
 #define EVAL_SAFE(n, env, dest) do {     eval_node((n),(env));     memcpy(&(dest), &g_return_val, sizeof(Val)); } while(0)
 
 /*  Return signal  */
-int g_returning=0;
-Val g_return_val;
-static int g_cur_line=0;  /* last known source line */
-static int g_ann_depth=0; /* annotation fire depth — suppress nested calls */
+_Thread_local int g_returning=0;
+_Thread_local Val g_return_val;
+static _Thread_local int g_cur_line=0;
+static _Thread_local int g_ann_depth=0;
 
 #define MAX_GRANTED_CAPS 64
 char g_granted_caps[MAX_GRANTED_CAPS][64];
@@ -418,11 +439,11 @@ int cap_is_granted(const char *name){
     return 0;
 }
 
-int g_throwing=0;     /* throw signal */
-char g_throw_msg[512]; /* thrown message */
-Val g_throw_val;       /* thrown value — use g_throw_msg for str content */
-int g_breaking=0;   /* break signal — exit innermost loop */
-int g_continuing=0;
+_Thread_local int g_throwing=0;
+_Thread_local char g_throw_msg[512];
+_Thread_local Val g_throw_val;
+_Thread_local int g_breaking=0;
+_Thread_local int g_continuing=0;
 int g_assert_count=0;
 
 static int lev_dist(const char *a, const char *b){
@@ -912,7 +933,8 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
         /* Short-circuit value-preserving evaluation for OR / AND */
         if(n->op == TK_OR){
             Val L = eval_node(n->left, env);
-            if(val_bool(L)) return L;
+            int is_err = (L.type==YS_ERR) || (L.type==YS_STRUCT && strcmp_u(L.struct_name,"Error")==0);
+            if(!is_err && val_bool(L)) return L;
             return eval_node(n->right, env);
         }
         if(n->op == TK_AND){
@@ -1175,6 +1197,10 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
         return result;
     }
 
+    case ND_SPAWN:
+        ys_spawn_block(n->body, env);
+        return make_nil();
+
     case ND_BLOCK: return eval_block(n,env);
 
     case ND_FN_LIT:{
@@ -1230,8 +1256,7 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
 
         /* dot calls — build fully qualified name (handles y.math.sqrt etc) */
         if(n->left){
-            static char qname[128];
-            /* walk left chain to build prefix */
+            char qname[128];
             Node *chain[8]; int depth=0;
             Node *cur2=n->left;
             while(cur2&&depth<8){
@@ -1240,7 +1265,6 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
                 else break;
             }
             int qi=0;
-            /* build from outermost to innermost */
             for(int ci=depth-1;ci>=0;ci--){
                 const char *seg=chain[ci]->name;
                 int si=0; while(seg[si]&&qi<120){qname[qi++]=seg[si++];}
@@ -1249,13 +1273,12 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
             const char *mth=n->name;
             int mi=0; while(mth[mi]&&qi<126){qname[qi++]=mth[mi++];}
             qname[qi]=0;
-            /* first try as builtin */
-            if(strncmp(qname,"y.",2)==0||qname[0]=='@')
+            if(strncmp(qname,"y.",2)==0||strncmp(qname,"chan.",5)==0||qname[0]=='@')
                 return call_builtin(qname,n->args,n->argc,env);
-            /* eval the object — works for identifiers AND chained calls */
-            static Val _obj_val_static;
-            { Val _obj_tmp=eval_node(n->left,env); memcpy(&_obj_val_static,&_obj_tmp,sizeof(Val)); }
-            Val obj_val=_obj_val_static;
+            Val obj_val=eval_node(n->left,env);
+            if(obj_val.type==YS_STRUCT && strcmp_u(obj_val.struct_name,"Chan")==0){
+                return ys_chan_method(obj_val,n->name,n->args,n->argc,env);
+            }
             /* impl method call: look up method in registry */
             if(obj_val.type==YS_STRUCT){
                 for(int mi2=0;mi2<nmethods;mi2++){
