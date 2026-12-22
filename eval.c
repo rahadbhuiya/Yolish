@@ -162,6 +162,8 @@ static void gc_mark_val(Val *v){
     if(v->field_vals) gc_mark_ptr(v->field_vals);
     if(v->map_keys)   gc_mark_ptr(v->map_keys);
     if(v->map_vals)   gc_mark_ptr(v->map_vals);
+    if(v->buf_data)   gc_mark_str((char*)v->buf_data);
+    if(v->ten_data)   gc_mark_str((char*)v->ten_data);
     /* closure environment — scan its local bindings */
     if(v->type == YS_FN && v->fn_env){
         Env *fe = (Env*)v->fn_env;
@@ -337,6 +339,7 @@ Val make_nil(void){
     r.cap_path[0]=0; r.arr_data=0; r.arr_len=0; r.arr_cap=0;
     r.struct_name[0]=0; r.field_vals=0; r.field_names=0; r.field_count=0;
     r.map_keys=0; r.map_vals=0; r.map_len=0; r.map_cap=0;
+    r.buf_data=0; r.buf_len=0; r.ten_data=0; r.ten_len=0;
     return r;
 }
 Val make_int(int64_t v){Val r=make_nil();r.type=YS_INT;r.ival=v;return r;}
@@ -366,6 +369,22 @@ Val make_str_n(const char *s, int len){
     memcpy(r.sval, s, (size_t)len);
     r.sval[len]=0;
     r.slen = len;
+    return r;
+}
+
+Val make_buf(int len){
+    if(len<0 || (int64_t)len > YS_MAX_STR_BYTES)
+        return ys_throw_msg("y.buf: invalid buffer length");
+    Val r=make_nil(); r.type=YS_BUF; r.buf_len=len;
+    if(len>0) r.buf_data=(uint8_t*)gc_alloc_str(len);
+    return r;
+}
+
+Val make_tensor(int len){
+    if(len<0 || (int64_t)len * (int64_t)sizeof(float) > YS_MAX_STR_BYTES)
+        return ys_throw_msg("y.tensor: invalid tensor length");
+    Val r=make_nil(); r.type=YS_TENSOR; r.ten_len=len;
+    if(len>0) r.ten_data=(float*)gc_alloc_str(len * (int)sizeof(float));
     return r;
 }
 Val make_cap(const char *path,int perm,int64_t fd){
@@ -444,6 +463,18 @@ void ys_print_val(Val v){
         puts("}");
     } else if(v.type==YS_CAP){
         puts("<cap:"); puts(v.cap_path); puts(">");
+    } else if(v.type==YS_BUF){
+        char tb[64]; snprintf(tb,sizeof(tb),"<buf:%d bytes>",v.buf_len); puts(tb);
+    } else if(v.type==YS_TENSOR){
+        puts("tensor([");
+        int n=v.ten_len<8?v.ten_len:8;
+        for(int i=0;i<n;i++){
+            char tb[32]; snprintf(tb,sizeof(tb),"%g",v.ten_data[i]);
+            if(i>0) puts(", ");
+            puts(tb);
+        }
+        if(v.ten_len>8) puts(", ...");
+        puts("])");
     } else {
         puts("nil");
     }
@@ -514,6 +545,15 @@ int ys_vals_equal(Val a, Val b){
                 if(strcmp(a.field_names[i],b.field_names[i])!=0) return 0;
                 if(!ys_vals_equal(a.field_vals[i],b.field_vals[i])) return 0;
             }
+            return 1;
+        case YS_BUF:
+            if(a.buf_len!=b.buf_len) return 0;
+            if(a.buf_data==b.buf_data) return 1;
+            return memcmp(a.buf_data,b.buf_data,(size_t)a.buf_len)==0;
+        case YS_TENSOR:
+            if(a.ten_len!=b.ten_len) return 0;
+            if(a.ten_data==b.ten_data) return 1;
+            for(int i=0;i<a.ten_len;i++) if(a.ten_data[i]!=b.ten_data[i]) return 0;
             return 1;
         default:       return 0;
     }
@@ -639,51 +679,67 @@ static int nmethods=0;
 
 /*  eval_node  */
 
+static void interp_grow(char **buf, int *cap, int need){
+    if(need <= *cap) return;
+    int nc = (*cap < 256) ? 256 : *cap;
+    while(nc < need){
+        if(nc > (1 << 29)) break;
+        nc *= 2;
+    }
+    char *nb = (char*)realloc(*buf, (size_t)nc);
+    if(nb){ *buf = nb; *cap = nc; }
+}
+static void interp_chr(char **buf, int *len, int *cap, char c){
+    interp_grow(buf, cap, *len + 2);
+    if(*len + 1 < *cap){ (*buf)[(*len)++] = c; (*buf)[*len] = 0; }
+}
+static void interp_str(char **buf, int *len, int *cap, const char *p){
+    if(!p) return;
+    int n = (int)strlen(p);
+    interp_grow(buf, cap, *len + n + 1);
+    if(*len + n < *cap){ memcpy(*buf + *len, p, (size_t)n); *len += n; (*buf)[*len] = 0; }
+}
+
 /*  String interpolation: "Hello {name}!"  */
 static Val eval_interp_str(const char *s, Env *env){
-    char out[8192]; int oi=0;
+    int ocap = 256, oi = 0;
+    char *out = (char*)malloc((size_t)ocap);
+    if(!out) return make_str("");
+    out[0] = 0;
     int i=0;
-    while(s[i]&&oi<8190){
+    while(s[i]){
         if(s[i]=='{'){
             i++;
             /* collect expression source until matching } */
-            char expr[128]; int ei=0;
+            char expr[256]; int ei=0;
             int depth=1;
-            while(s[i]&&ei<126){
+            while(s[i]&&ei<254){
                 if(s[i]=='{') depth++;
                 if(s[i]=='}'){depth--;if(depth==0){i++;break;}}
                 expr[ei++]=s[i++];
             }
             expr[ei]=0;
             if(ei==0) continue;
-           
+
             {
                 int all_digits=1;
                 for(int _di=0;_di<ei;_di++) if(expr[_di]<'0'||expr[_di]>'9'){all_digits=0;break;}
                 if(all_digits){
-                    if(oi<8188){ out[oi++]='{';
-                        for(int _di=0;_di<ei&&oi<8188;_di++) out[oi++]=expr[_di];
-                        out[oi++]='}';
-                    }
+                    interp_chr(&out, &oi, &ocap, '{');
+                    interp_str(&out, &oi, &ocap, expr);
+                    interp_chr(&out, &oi, &ocap, '}');
                     continue;
                 }
             }
-            /* parse and eval the expression */
             Lexer el; lex_init(&el,expr,ei);
             parser_pool_save();
             Node *en=parse_program(&el);
-            /* eval: just eval first statement */
             Val rv=make_nil();
             if(en&&en->stmtc>0) rv=eval_node(en->stmts[0],env);
             parser_pool_restore();
-            /* convert to string */
-            char tmp[128]; int ti=0;
             if(rv.type==YS_INT){
-                int64_t v=rv.ival; int neg=v<0; if(neg)v=-v;
-                char tb[32]; int tbi=0;
-                do{tb[tbi++]=(char)('0'+(v%10));v/=10;}while(v>0);
-                if(neg&&oi<8188) out[oi++]='-';
-                while(tbi>0&&oi<8188) out[oi++]=tb[--tbi];
+                char tb[32]; snprintf(tb,sizeof(tb),"%lld",(long long)rv.ival);
+                interp_str(&out, &oi, &ocap, tb);
             } else if(rv.type==YS_FLOAT){
                 char tb[64];
                 snprintf(tb,sizeof(tb),"%.6f",rv.fval);
@@ -691,42 +747,38 @@ static Val eval_interp_str(const char *s, Env *env){
                 for(int _i=0;tb[_i];_i++){if(tb[_i]=='.')dot=_i;last2=_i;}
                 if(dot>=0){while(last2>dot+1&&tb[last2]=='0')last2--;}
                 tb[last2+1]=0;
-                for(int _i=0;tb[_i]&&oi<8188;_i++) out[oi++]=tb[_i];
+                interp_str(&out, &oi, &ocap, tb);
             } else if(rv.type==YS_STR){
-                int si2=0; while(rv.sval[si2]&&oi<8188)out[oi++]=rv.sval[si2++];
+                interp_str(&out, &oi, &ocap, rv.sval);
             } else if(rv.type==YS_ARR){
-                out[oi++]='[';
-                for(int _ai=0;_ai<rv.arr_len&&oi<8188;_ai++){
+                interp_chr(&out, &oi, &ocap, '[');
+                for(int _ai=0;_ai<rv.arr_len;_ai++){
                     Val _el=rv.arr_data[_ai];
                     if(_el.type==YS_INT){
-                        int64_t v=_el.ival; int neg=v<0; if(neg)v=-v;
-                        char tb[24]; int ti=0;
-                        do{tb[ti++]=(char)('0'+(v%10));v/=10;}while(v>0);
-                        if(neg&&oi<8188)out[oi++]='-';
-                        while(ti>0&&oi<8188)out[oi++]=tb[--ti];
+                        char tb[32]; snprintf(tb,sizeof(tb),"%lld",(long long)_el.ival);
+                        interp_str(&out, &oi, &ocap, tb);
                     } else if(_el.type==YS_STR){
-                        int _si=0; while(_el.sval[_si]&&oi<8188)out[oi++]=_el.sval[_si++];
+                        interp_str(&out, &oi, &ocap, _el.sval);
                     } else {
-                        out[oi++]='?';
+                        interp_chr(&out, &oi, &ocap, '?');
                     }
-                    if(_ai<rv.arr_len-1&&oi<8188){out[oi++]=','; out[oi++]=' ';}
+                    if(_ai<rv.arr_len-1) interp_str(&out, &oi, &ocap, ", ");
                 }
-                out[oi++]=']';
+                interp_chr(&out, &oi, &ocap, ']');
             } else if(rv.type==YS_BOOL){
-                const char *bs2=rv.bval?"true":"false"; while(*bs2&&oi<8188)out[oi++]=*bs2++;
+                interp_str(&out, &oi, &ocap, rv.bval?"true":"false");
             } else if(rv.type==YS_NIL){
-                const char *ns="nil"; while(*ns&&oi<8188)out[oi++]=*ns++;
+                interp_str(&out, &oi, &ocap, "nil");
             }
-            (void)tmp; (void)ti;
         } else if(s[i]=='\\' && s[i+1]=='{'){
-            /* escaped brace \{ → literal { */
-            out[oi++]='{'; i+=2;
+            interp_chr(&out, &oi, &ocap, '{'); i+=2;
         } else {
-            out[oi++]=s[i++];
+            interp_chr(&out, &oi, &ocap, s[i++]);
         }
     }
-    out[oi]=0;
-    return make_str(out);
+    Val res = make_str_n(out, oi);
+    free(out);
+    return res;
 }
 
 /*  Module function call — in separate fn to reduce eval_node stack frame  */

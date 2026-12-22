@@ -121,6 +121,10 @@ struct Val {
     Val     *map_vals;
     int      map_len;
     int      map_cap;
+    uint8_t *buf_data;
+    int      buf_len;
+    float   *ten_data;
+    int      ten_len;
 };
 
 /* Value type constants */
@@ -135,6 +139,8 @@ struct Val {
 #define YS_STRUCT 8
 #define YS_ERR    9
 #define YS_MAP    10
+#define YS_BUF    11
+#define YS_TENSOR 12
 
 /* Environment */
 
@@ -198,6 +204,9 @@ Val     make_int(int64_t v);
 Val     make_float(double v);
 Val     make_bool(int v);
 Val     make_str(const char *s);
+Val     make_str_n(const char *s, int len);
+Val     make_buf(int len);
+Val     make_tensor(int len);
 int64_t val_int(Val v);
 double  val_float(Val v);
 int     val_bool(Val v);

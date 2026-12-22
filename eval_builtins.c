@@ -43,6 +43,113 @@
 
 #include "eval_internal.h"
 
+typedef struct {
+    char *data;
+    int   len;
+    int   cap;
+} YsStrBuf;
+
+static void ys_sb_init(YsStrBuf *sb){
+    sb->cap = 256;
+    sb->len = 0;
+    sb->data = (char*)malloc((size_t)sb->cap);
+    if(sb->data) sb->data[0] = 0;
+    else sb->cap = 0;
+}
+
+static void ys_sb_grow(YsStrBuf *sb, int need){
+    if(need <= sb->cap || !sb->data) return;
+    int nc = sb->cap;
+    while(nc < need){
+        if(nc > (1 << 29)) return;
+        nc *= 2;
+    }
+    char *nb = (char*)realloc(sb->data, (size_t)nc);
+    if(nb){ sb->data = nb; sb->cap = nc; }
+}
+
+static void ys_sb_chr(YsStrBuf *sb, char c){
+    ys_sb_grow(sb, sb->len + 2);
+    if(sb->data && sb->len + 1 < sb->cap){
+        sb->data[sb->len++] = c;
+        sb->data[sb->len] = 0;
+    }
+}
+
+static void ys_sb_str(YsStrBuf *sb, const char *p){
+    if(!p) return;
+    int n = (int)strlen(p);
+    ys_sb_grow(sb, sb->len + n + 1);
+    if(sb->data && sb->len + n < sb->cap){
+        memcpy(sb->data + sb->len, p, (size_t)n);
+        sb->len += n;
+        sb->data[sb->len] = 0;
+    }
+}
+
+static void ys_sb_free(YsStrBuf *sb){
+    free(sb->data);
+    sb->data = NULL; sb->len = 0; sb->cap = 0;
+}
+
+static void json_write_escaped(YsStrBuf *sb, const char *s){
+    ys_sb_chr(sb, '"');
+    if(s){
+        for(int i=0; s[i]; i++){
+            unsigned char c = (unsigned char)s[i];
+            if(c=='"'){ ys_sb_str(sb, "\\\""); }
+            else if(c=='\\'){ ys_sb_str(sb, "\\\\"); }
+            else if(c=='\n'){ ys_sb_str(sb, "\\n"); }
+            else if(c=='\t'){ ys_sb_str(sb, "\\t"); }
+            else if(c=='\r'){ ys_sb_str(sb, "\\r"); }
+            else ys_sb_chr(sb, (char)c);
+        }
+    }
+    ys_sb_chr(sb, '"');
+}
+
+static void json_write_val(YsStrBuf *sb, Val v, int depth){
+    if(depth > 64){ ys_sb_str(sb, "null"); return; }
+    if(v.type==YS_STR){
+        json_write_escaped(sb, v.sval);
+    } else if(v.type==YS_INT){
+        char tmp[32]; snprintf(tmp, sizeof(tmp), "%lld", (long long)v.ival);
+        ys_sb_str(sb, tmp);
+    } else if(v.type==YS_FLOAT){
+        char tmp[32]; snprintf(tmp, sizeof(tmp), "%g", v.fval);
+        ys_sb_str(sb, tmp);
+    } else if(v.type==YS_BOOL){
+        ys_sb_str(sb, v.bval ? "true" : "false");
+    } else if(v.type==YS_ARR){
+        ys_sb_chr(sb, '[');
+        for(int i=0; i<v.arr_len; i++){
+            if(i>0) ys_sb_str(sb, ", ");
+            json_write_val(sb, v.arr_data[i], depth+1);
+        }
+        ys_sb_chr(sb, ']');
+    } else if(v.type==YS_STRUCT){
+        ys_sb_chr(sb, '{');
+        for(int i=0; i<v.field_count; i++){
+            if(i>0) ys_sb_str(sb, ", ");
+            json_write_escaped(sb, v.field_names[i]);
+            ys_sb_str(sb, ": ");
+            json_write_val(sb, v.field_vals[i], depth+1);
+        }
+        ys_sb_chr(sb, '}');
+    } else if(v.type==YS_MAP){
+        ys_sb_chr(sb, '{');
+        for(int i=0; i<v.map_len; i++){
+            if(i>0) ys_sb_str(sb, ", ");
+            json_write_escaped(sb, v.map_keys[i].type==YS_STR ? v.map_keys[i].sval : "");
+            ys_sb_str(sb, ": ");
+            json_write_val(sb, v.map_vals[i], depth+1);
+        }
+        ys_sb_chr(sb, '}');
+    } else {
+        ys_sb_str(sb, "null");
+    }
+}
+
 /* ---- --sandbox: capability enforcement for builtins that touch the outside world.
    Without --sandbox nothing changes (backwards compatible). With it, every such
    builtin needs a capability given on the command line (--grant fs.read,net.connect);
@@ -221,6 +328,8 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
         Val v=eval_node(args[s],env);
         if(v.type==YS_ARR) return make_int(v.arr_len);
         if(v.type==YS_MAP) return make_int(ys_map_count_live(&v));
+        if(v.type==YS_BUF) return make_int(v.buf_len);
+        if(v.type==YS_TENSOR) return make_int(v.ten_len);
         return make_int(str_len_u(v.sval));
     }
     /* y.abs */
@@ -1284,27 +1393,99 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
 #endif
     }
 
-    /* process.spawn(cmd) → string (stdout captured) */
+    /* process.spawn(cmd) → string (stdout captured, dynamic buffer) */
     if(strcmp_u(name,"process.spawn")==0){
         int s=(argc>1)?1:0;
         Val cmd_v=eval_node(args[s],env);
         if(g_throwing) return make_nil();
-        static char pbuf[8192]; int pn=0;
+        if(cmd_v.type!=YS_STR) return ys_throw_msg("process.spawn: command must be a string");
 #ifndef _WIN32
         FILE *pp=popen(cmd_v.sval,"r");
 #else
         FILE *pp=_popen(cmd_v.sval,"r");
 #endif
         if(!pp){ g_throwing=1; snprintf(g_throw_msg,sizeof(g_throw_msg),"process.spawn: failed to run '%.100s'",cmd_v.sval); return make_nil(); }
-        int c;
-        while(pn<8190 && (c=fgetc(pp))!=EOF) pbuf[pn++]=(char)c;
-        pbuf[pn]=0;
+        YsStrBuf sb; ys_sb_init(&sb);
+        char chunk[4096]; size_t nr;
+        while((nr=fread(chunk,1,sizeof(chunk),pp))>0){
+            ys_sb_grow(&sb, sb.len + (int)nr + 1);
+            if(sb.data && sb.len + (int)nr < sb.cap){
+                memcpy(sb.data + sb.len, chunk, nr);
+                sb.len += (int)nr;
+                sb.data[sb.len] = 0;
+            }
+        }
 #ifndef _WIN32
         pclose(pp);
 #else
         _pclose(pp);
 #endif
-        return make_str(pbuf);
+        Val out = make_str_n(sb.data ? sb.data : "", sb.len);
+        ys_sb_free(&sb);
+        return out;
+    }
+
+    /* process.spawn_exec(prog, args) → string (direct execvp without shell) */
+    if(strcmp_u(name,"process.spawn_exec")==0){
+        int s=(argc>2)?1:0;
+        Val prog_v=eval_node(args[s],env);
+        Val argv_v=(argc>s+1)?eval_node(args[s+1],env):make_nil();
+        if(g_throwing) return make_nil();
+        if(prog_v.type!=YS_STR) return ys_throw_msg("process.spawn_exec: program must be a string");
+        if(argv_v.type!=YS_NIL && argv_v.type!=YS_ARR)
+            return ys_throw_msg("process.spawn_exec: args must be an array of strings");
+        int nargs = (argv_v.type==YS_ARR) ? argv_v.arr_len : 0;
+#ifndef _WIN32
+        int pfd[2];
+        if(pipe(pfd)!=0) return ys_throw_msg("process.spawn_exec: pipe failed");
+        char **av = (char**)calloc((size_t)(nargs+2), sizeof(char*));
+        if(!av){ close(pfd[0]); close(pfd[1]); return ys_throw_msg("process.spawn_exec: oom"); }
+        av[0] = prog_v.sval;
+        for(int i=0;i<nargs;i++){
+            if(argv_v.arr_data[i].type!=YS_STR){
+                free(av); close(pfd[0]); close(pfd[1]);
+                return ys_throw_msg("process.spawn_exec: every arg must be a string");
+            }
+            av[i+1] = argv_v.arr_data[i].sval;
+        }
+        pid_t pid = fork();
+        if(pid < 0){
+            free(av); close(pfd[0]); close(pfd[1]);
+            return ys_throw_msg("process.spawn_exec: fork failed");
+        }
+        if(pid == 0){
+            close(pfd[0]);
+            dup2(pfd[1], STDOUT_FILENO);
+            close(pfd[1]);
+            execvp(prog_v.sval, av);
+            _exit(127);
+        }
+        free(av);
+        close(pfd[1]);
+        YsStrBuf sb; ys_sb_init(&sb);
+        char chunk[4096]; ssize_t nr;
+        while((nr=read(pfd[0], chunk, sizeof(chunk)))>0){
+            ys_sb_grow(&sb, sb.len + (int)nr + 1);
+            if(sb.data && sb.len + (int)nr < sb.cap){
+                memcpy(sb.data + sb.len, chunk, (size_t)nr);
+                sb.len += (int)nr;
+                sb.data[sb.len] = 0;
+            }
+        }
+        close(pfd[0]);
+        int st=0;
+        waitpid(pid, &st, 0);
+        if(WIFEXITED(st) && WEXITSTATUS(st)==127 && sb.len==0){
+            ys_sb_free(&sb);
+            return ys_throw_msg("process.spawn_exec: execvp failed");
+        }
+        Val out = make_str_n(sb.data ? sb.data : "", sb.len);
+        ys_sb_free(&sb);
+        return out;
+#else
+        (void)nargs;
+        return ys_throw_msg("process.spawn_exec: not supported on Windows");
+#endif
     }
 
     /* process.spawn_code(cmd) → int (exit code) */
@@ -1570,60 +1751,11 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
         int s=(argc>1)?1:0;
         Val v=eval_node(args[s],env);
         if(g_throwing) return make_nil();
-        static char jb[8192]; int ji=0;
-
-        /* inline serializer — handles str/int/float/bool/nil/arr/struct */
-        #define JS_CHR(c) do{ if(ji<8188) jb[ji++]=(c); }while(0)
-        #define JS_STR(p) do{ const char *_p=(p); while(*_p&&ji<8186) jb[ji++]=*_p++; }while(0)
-
-        if(v.type==YS_STR){
-            JS_CHR('"');
-            for(int i=0;v.sval[i]&&ji<8184;i++){
-                char _c=v.sval[i];
-                if(_c=='"'){JS_CHR('\\');JS_CHR('"');}
-                else if(_c=='\\'){JS_CHR('\\');JS_CHR('\\');}
-                else if(_c=='\n'){JS_CHR('\\');JS_CHR('n');}
-                else if(_c=='\t'){JS_CHR('\\');JS_CHR('t');}
-                else JS_CHR(_c);
-            }
-            JS_CHR('"');
-        } else if(v.type==YS_INT){
-            char tmp[24]; int_to_str(v.ival,tmp); JS_STR(tmp);
-        } else if(v.type==YS_FLOAT){
-            char tmp[32]; snprintf(tmp,sizeof(tmp),"%g",v.fval); JS_STR(tmp);
-        } else if(v.type==YS_BOOL){
-            JS_STR(v.bval?"true":"false");
-        } else if(v.type==YS_NIL){
-            JS_STR("null");
-        } else if(v.type==YS_ARR){
-            JS_CHR('[');
-            for(int i=0;i<v.arr_len;i++){
-                if(i>0){JS_CHR(',');JS_CHR(' ');}
-                Val el=v.arr_data[i];
-                if(el.type==YS_STR){ JS_CHR('"'); JS_STR(el.sval); JS_CHR('"'); }
-                else if(el.type==YS_INT){ char tmp[24]; int_to_str(el.ival,tmp); JS_STR(tmp); }
-                else if(el.type==YS_FLOAT){ char tmp[32]; snprintf(tmp,sizeof(tmp),"%g",el.fval); JS_STR(tmp); }
-                else if(el.type==YS_BOOL){ JS_STR(el.bval?"true":"false"); }
-                else { JS_STR("null"); }
-            }
-            JS_CHR(']');
-        } else if(v.type==YS_STRUCT){
-            JS_CHR('{');
-            for(int i=0;i<v.field_count;i++){
-                if(i>0){JS_CHR(',');JS_CHR(' ');}
-                JS_CHR('"'); JS_STR(v.field_names[i]); JS_CHR('"'); JS_CHR(':'); JS_CHR(' ');
-                Val fv=v.field_vals[i];
-                if(fv.type==YS_STR){ JS_CHR('"'); JS_STR(fv.sval); JS_CHR('"'); }
-                else if(fv.type==YS_INT){ char tmp[24]; int_to_str(fv.ival,tmp); JS_STR(tmp); }
-                else if(fv.type==YS_FLOAT){ char tmp[32]; snprintf(tmp,sizeof(tmp),"%g",fv.fval); JS_STR(tmp); }
-                else if(fv.type==YS_BOOL){ JS_STR(fv.bval?"true":"false"); }
-                else { JS_STR("null"); }
-            }
-            JS_CHR('}');
-        }
-        #undef JS_CHR
-        #undef JS_STR
-        jb[ji]=0; return make_str(jb);
+        YsStrBuf sb; ys_sb_init(&sb);
+        json_write_val(&sb, v, 0);
+        Val out = make_str_n(sb.data ? sb.data : "", sb.len);
+        ys_sb_free(&sb);
+        return out;
     }
 
     /* y.json.parse(str) → value */
@@ -1640,18 +1772,22 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
         /* string */
         if(js[jp]=='"'){
             jp++;
-            static char jsbuf[8192]; int jsi=0;
+            YsStrBuf sb; ys_sb_init(&sb);
             while(js[jp]&&js[jp]!='"'){
                 if(js[jp]=='\\'&&js[jp+1]){
                     jp++;
-                    if(js[jp]=='n'&&jsi<8190) jsbuf[jsi++]='\n';
-                    else if(js[jp]=='t'&&jsi<8190) jsbuf[jsi++]='\t';
-                    else if(jsi<8190) jsbuf[jsi++]=js[jp];
-                } else { if(jsi<8190) jsbuf[jsi++]=js[jp]; }
+                    if(js[jp]=='n') ys_sb_chr(&sb, '\n');
+                    else if(js[jp]=='t') ys_sb_chr(&sb, '\t');
+                    else if(js[jp]=='r') ys_sb_chr(&sb, '\r');
+                    else ys_sb_chr(&sb, js[jp]);
+                } else {
+                    ys_sb_chr(&sb, js[jp]);
+                }
                 jp++;
             }
-            jsbuf[jsi]=0;
-            return make_str(jsbuf);
+            Val out = make_str_n(sb.data ? sb.data : "", sb.len);
+            ys_sb_free(&sb);
+            return out;
         }
         /* boolean/null */
         if(js[jp]=='t'&&js[jp+1]=='r'&&js[jp+2]=='u'&&js[jp+3]=='e') return make_bool(1);
@@ -2500,9 +2636,221 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
         } else if(bv.type==YS_STR){
             size_t w=fwrite(bv.sval,1,(size_t)bv.slen,fp);
             written=(int)w;
+        } else if(bv.type==YS_BUF && bv.buf_data && bv.buf_len>0){
+            size_t w=fwrite(bv.buf_data,1,(size_t)bv.buf_len,fp);
+            written=(int)w;
         }
         fclose(fp);
         return make_int(written);
+    }
+
+    /* Contiguous byte buffers: y.buf.* */
+    if(strcmp_u(name,"y.buf.new")==0){
+        int s=(argc>1)?1:0;
+        Val lv=eval_node(args[s],env);
+        if(g_throwing) return make_nil();
+        int64_t n=val_int(lv);
+        if(n<0||n>YS_MAX_STR_BYTES) return ys_throw_msg("y.buf.new: size out of range");
+        return make_buf((int)n);
+    }
+    if(strcmp_u(name,"y.buf.len")==0){
+        int s=(argc>1)?1:0;
+        Val bv=eval_node(args[s],env);
+        if(g_throwing) return make_nil();
+        if(bv.type!=YS_BUF) return ys_throw_msg("y.buf.len: expected buffer");
+        return make_int(bv.buf_len);
+    }
+    if(strcmp_u(name,"y.buf.get")==0){
+        int s=(argc>2)?1:0;
+        Val bv=eval_node(args[s],env);
+        Val iv=(argc>s+1)?eval_node(args[s+1],env):make_int(-1);
+        if(g_throwing) return make_nil();
+        if(bv.type!=YS_BUF) return ys_throw_msg("y.buf.get: expected buffer");
+        int64_t idx=val_int(iv);
+        if(!bv.buf_data||idx<0||idx>=bv.buf_len) return ys_throw_msg("y.buf.get: index out of range");
+        return make_int(bv.buf_data[idx]);
+    }
+    if(strcmp_u(name,"y.buf.set")==0){
+        int s=(argc>3)?1:0;
+        Val bv=eval_node(args[s],env);
+        Val iv=(argc>s+1)?eval_node(args[s+1],env):make_int(-1);
+        Val vv=(argc>s+2)?eval_node(args[s+2],env):make_int(0);
+        if(g_throwing) return make_nil();
+        if(bv.type!=YS_BUF) return ys_throw_msg("y.buf.set: expected buffer");
+        int64_t idx=val_int(iv);
+        if(!bv.buf_data||idx<0||idx>=bv.buf_len) return ys_throw_msg("y.buf.set: index out of range");
+        bv.buf_data[idx]=(uint8_t)(val_int(vv)&0xFF);
+        return make_nil();
+    }
+    if(strcmp_u(name,"y.buf.from_str")==0){
+        int s=(argc>1)?1:0;
+        Val sv=eval_node(args[s],env);
+        if(g_throwing) return make_nil();
+        if(sv.type!=YS_STR) return ys_throw_msg("y.buf.from_str: expected string");
+        Val b=make_buf(sv.slen);
+        if(g_throwing) return make_nil();
+        if(sv.slen>0 && b.buf_data) memcpy(b.buf_data, sv.sval, (size_t)sv.slen);
+        return b;
+    }
+    if(strcmp_u(name,"y.buf.to_str")==0){
+        int s=(argc>1)?1:0;
+        Val bv=eval_node(args[s],env);
+        if(g_throwing) return make_nil();
+        if(bv.type!=YS_BUF) return ys_throw_msg("y.buf.to_str: expected buffer");
+        return make_str_n((const char*)bv.buf_data, bv.buf_len);
+    }
+
+    /* Contiguous f32 tensors for AI/numeric workloads: y.tensor.* */
+    if(strcmp_u(name,"y.tensor.new")==0){
+        int s=(argc>1)?1:0;
+        Val lv=eval_node(args[s],env);
+        if(g_throwing) return make_nil();
+        int64_t n=val_int(lv);
+        if(n<0||n*(int64_t)sizeof(float)>YS_MAX_STR_BYTES)
+            return ys_throw_msg("y.tensor.new: size out of range");
+        return make_tensor((int)n);
+    }
+    if(strcmp_u(name,"y.tensor.from_array")==0){
+        int s=(argc>1)?1:0;
+        Val av=eval_node(args[s],env);
+        if(g_throwing) return make_nil();
+        if(av.type!=YS_ARR) return ys_throw_msg("y.tensor.from_array: expected array");
+        Val t=make_tensor(av.arr_len);
+        if(g_throwing) return make_nil();
+        for(int i=0;i<av.arr_len;i++) t.ten_data[i]=(float)val_float(av.arr_data[i]);
+        return t;
+    }
+    if(strcmp_u(name,"y.tensor.len")==0){
+        int s=(argc>1)?1:0;
+        Val tv=eval_node(args[s],env);
+        if(g_throwing) return make_nil();
+        if(tv.type!=YS_TENSOR) return ys_throw_msg("y.tensor.len: expected tensor");
+        return make_int(tv.ten_len);
+    }
+    if(strcmp_u(name,"y.tensor.get")==0){
+        int s=(argc>2)?1:0;
+        Val tv=eval_node(args[s],env);
+        Val iv=(argc>s+1)?eval_node(args[s+1],env):make_int(-1);
+        if(g_throwing) return make_nil();
+        if(tv.type!=YS_TENSOR) return ys_throw_msg("y.tensor.get: expected tensor");
+        int64_t idx=val_int(iv);
+        if(!tv.ten_data||idx<0||idx>=tv.ten_len) return ys_throw_msg("y.tensor.get: index out of range");
+        return make_float((double)tv.ten_data[idx]);
+    }
+    if(strcmp_u(name,"y.tensor.set")==0){
+        int s=(argc>3)?1:0;
+        Val tv=eval_node(args[s],env);
+        Val iv=(argc>s+1)?eval_node(args[s+1],env):make_int(-1);
+        Val vv=(argc>s+2)?eval_node(args[s+2],env):make_float(0.0);
+        if(g_throwing) return make_nil();
+        if(tv.type!=YS_TENSOR) return ys_throw_msg("y.tensor.set: expected tensor");
+        int64_t idx=val_int(iv);
+        if(!tv.ten_data||idx<0||idx>=tv.ten_len) return ys_throw_msg("y.tensor.set: index out of range");
+        tv.ten_data[idx]=(float)val_float(vv);
+        return make_nil();
+    }
+    if(strcmp_u(name,"y.tensor.dot")==0){
+        int s=(argc>2)?1:0;
+        Val a=eval_node(args[s],env);
+        Val b=(argc>s+1)?eval_node(args[s+1],env):make_nil();
+        if(g_throwing) return make_nil();
+        if(a.type!=YS_TENSOR||b.type!=YS_TENSOR) return ys_throw_msg("y.tensor.dot: expected tensors");
+        if(a.ten_len!=b.ten_len) return ys_throw_msg("y.tensor.dot: length mismatch");
+        double acc=0.0;
+        for(int i=0;i<a.ten_len;i++) acc+=(double)a.ten_data[i]*(double)b.ten_data[i];
+        return make_float(acc);
+    }
+    if(strcmp_u(name,"y.tensor.add")==0){
+        int s=(argc>2)?1:0;
+        Val a=eval_node(args[s],env);
+        Val b=(argc>s+1)?eval_node(args[s+1],env):make_nil();
+        if(g_throwing) return make_nil();
+        if(a.type!=YS_TENSOR||b.type!=YS_TENSOR) return ys_throw_msg("y.tensor.add: expected tensors");
+        if(a.ten_len!=b.ten_len) return ys_throw_msg("y.tensor.add: length mismatch");
+        Val out=make_tensor(a.ten_len);
+        if(g_throwing) return make_nil();
+        for(int i=0;i<a.ten_len;i++) out.ten_data[i]=a.ten_data[i]+b.ten_data[i];
+        return out;
+    }
+    if(strcmp_u(name,"y.tensor.scale")==0){
+        int s=(argc>2)?1:0;
+        Val a=eval_node(args[s],env);
+        Val sv=(argc>s+1)?eval_node(args[s+1],env):make_float(1.0);
+        if(g_throwing) return make_nil();
+        if(a.type!=YS_TENSOR) return ys_throw_msg("y.tensor.scale: expected tensor");
+        float sc=(float)val_float(sv);
+        Val out=make_tensor(a.ten_len);
+        if(g_throwing) return make_nil();
+        for(int i=0;i<a.ten_len;i++) out.ten_data[i]=a.ten_data[i]*sc;
+        return out;
+    }
+    if(strcmp_u(name,"y.tensor.relu")==0){
+        int s=(argc>1)?1:0;
+        Val a=eval_node(args[s],env);
+        if(g_throwing) return make_nil();
+        if(a.type!=YS_TENSOR) return ys_throw_msg("y.tensor.relu: expected tensor");
+        Val out=make_tensor(a.ten_len);
+        if(g_throwing) return make_nil();
+        for(int i=0;i<a.ten_len;i++){
+            float v=a.ten_data[i];
+            out.ten_data[i]=(v>0.0f)?v:0.0f;
+        }
+        return out;
+    }
+    if(strcmp_u(name,"y.tensor.sum")==0){
+        int s=(argc>1)?1:0;
+        Val a=eval_node(args[s],env);
+        if(g_throwing) return make_nil();
+        if(a.type!=YS_TENSOR) return ys_throw_msg("y.tensor.sum: expected tensor");
+        double acc=0.0;
+        for(int i=0;i<a.ten_len;i++) acc+=(double)a.ten_data[i];
+        return make_float(acc);
+    }
+    if(strcmp_u(name,"y.tensor.softmax")==0){
+        int s=(argc>1)?1:0;
+        Val a=eval_node(args[s],env);
+        if(g_throwing) return make_nil();
+        if(a.type!=YS_TENSOR) return ys_throw_msg("y.tensor.softmax: expected tensor");
+        Val out=make_tensor(a.ten_len);
+        if(g_throwing || a.ten_len==0) return out;
+        float mx=a.ten_data[0];
+        for(int i=1;i<a.ten_len;i++) if(a.ten_data[i]>mx) mx=a.ten_data[i];
+        double denom=0.0;
+        for(int i=0;i<a.ten_len;i++){
+            float e=expf(a.ten_data[i]-mx);
+            out.ten_data[i]=e;
+            denom+=(double)e;
+        }
+        if(denom>0.0){
+            for(int i=0;i<a.ten_len;i++) out.ten_data[i]=(float)((double)out.ten_data[i]/denom);
+        }
+        return out;
+    }
+    if(strcmp_u(name,"y.tensor.matmul")==0){
+        /* y.tensor.matmul(a, b, m, k, n) -> flat (m*n) f32 tensor */
+        int s=(argc>5)?1:0;
+        Val a=eval_node(args[s],env);
+        Val b=(argc>s+1)?eval_node(args[s+1],env):make_nil();
+        int64_t m=(argc>s+2)?val_int(eval_node(args[s+2],env)):0;
+        int64_t k=(argc>s+3)?val_int(eval_node(args[s+3],env)):0;
+        int64_t n=(argc>s+4)?val_int(eval_node(args[s+4],env)):0;
+        if(g_throwing) return make_nil();
+        if(a.type!=YS_TENSOR||b.type!=YS_TENSOR) return ys_throw_msg("y.tensor.matmul: expected tensors");
+        if(m<=0||k<=0||n<=0 || m*k!=a.ten_len || k*n!=b.ten_len)
+            return ys_throw_msg("y.tensor.matmul: dimension mismatch");
+        if(m*n*(int64_t)sizeof(float) > YS_MAX_STR_BYTES)
+            return ys_throw_msg("y.tensor.matmul: output too large");
+        Val out=make_tensor((int)(m*n));
+        if(g_throwing) return make_nil();
+        for(int64_t i=0;i<m;i++){
+            for(int64_t p=0;p<k;p++){
+                float aik=a.ten_data[i*k+p];
+                for(int64_t j=0;j<n;j++){
+                    out.ten_data[i*n+j]+=aik*b.ten_data[p*n+j];
+                }
+            }
+        }
+        return out;
     }
 
    
