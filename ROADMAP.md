@@ -4,14 +4,12 @@
 
 ## Vision
 
-Yolish is the scripting and automation language of Exploidus OS.
+Yolish is a general-purpose, capability-aware systems and AI programming language
+(also serving as the native scripting and tooling language of Exploidus OS).
 
-The goal is simple: a lightweight, capability-aware language that makes
-it easy to write OS tools, config scripts, and system utilities, with
-security built in from the start.
-
-Yolish is not trying to replace Rust or C. It is the glue language of
-Exploidus, readable, safe, and practical.
+The goal is simple: combine readable high-level ergonomics with real systems
+performance, explicit capability sandboxing, and low-level control—spanning
+AI/ML workloads, OS utilities, network services, and embedded/kernel tooling.
 
 ---
 
@@ -495,32 +493,20 @@ Exploidus, readable, safe, and practical.
   the whole toolchain at once
 - Pending: Constant folding and dead code elimination
 
-### v3.0: Exploidus Integration
-- Deep Exploidus OS kernel integration
-- Capability tokens validated by kernel (not just runtime)
-- `@intent` annotations wired to OS scheduler directly
-- Sandboxed script execution model
-- Yolish as the official shell scripting language of Exploidus
-
----
-
-## What Yolish will NOT do
-
-These are intentionally out of scope. Yolish stays focused.
-
-- No generics or traits, use structs and closures instead
-- No async/await or threading, Exploidus handles concurrency at the OS level
-- No macros or metaprogramming, keep the language readable
-- No GUI toolkit, that belongs in a separate Exploidus UI framework
-- No package registry, modules are plain `.y` files, no dependency hell
-- No FFI / C interop, capabilities handle OS access; Yolish is not a systems language
+### v3.0: General-Purpose Systems, AI & Low-Level Architecture
+- **Tagged-union `Val` (16–24 bytes) + heap objects:** replace the 304-byte by-value `Val` struct so tight loops and recursion approach native C/Rust speed
+- **C11 / LLVM / QBE native backend:** compile full Yolish (closures, structs, maps, GC/arenas) to optimized machine code across x86-64 and ARM64 (Linux, Windows, macOS, Exploidus OS)
+- **Typed contiguous buffers (`u8[]`, `f32[]`, `f64[]`):** zero-overhead slices and SIMD-friendly tensor/packet memory without per-element `Val` boxing
+- **Native C FFI:** call C ABIs directly (BLAS, ONNX Runtime, CUDA, `io_uring`, SQLite, OpenSSL) from compiled Yolish
+- **Safe `process.spawn` (`fork`/`execvp`) & unbounded `y.json`/interpolation buffers:** remove `popen` shell injection risk and 8 KiB truncation
+- **Concurrency & deterministic cleanup:** expand `spawn`/`chan` into structured concurrency with `defer`/scoped resource cleanup
+- **Exploidus OS integration:** kernel-validated capability tokens and `@intent` scheduler hooks as a first-class OS target
 
 ---
 
 ## Development Philosophy
 
-- Simplicity over features
-- Security by default, no resource access without a capability
-- Lightweight, fast startup, low memory, no VM overhead for simple scripts
-- Readable, someone unfamiliar with Yolish can still read it
-- Focused, does one thing well: scripting for Exploidus OS
+- Safety and explicit capability sandboxing by default (`--sandbox --grant`)
+- Zero-cliff performance path: AST interpreter → bytecode VM → optimizing native compiler
+- Readable syntax without sacrificing low-level control
+- First-class support for Linux, Windows, macOS, and Exploidus OS

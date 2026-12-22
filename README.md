@@ -5,8 +5,8 @@
 <h1 align="center">Yolish</h1>
 
 <p align="center">
-  <strong>The official programming language of Exploidus OS.</strong><br/>
-  Fast, expressive, capability-aware, with a native x86-64 compiler.
+  <strong>A general-purpose, capability-aware systems &amp; AI programming language.</strong><br/>
+  Fast, expressive, sandboxable, with an interpreter, bytecode VM, and native compiler (also powers Exploidus OS).
 </p>
 
 <p align="center">
