@@ -1,4 +1,5 @@
 #include "yolish.h"
+#include <setjmp.h>
 
 /* Forward declarations */
 static Node *parse_expr(Lexer *l);
@@ -11,13 +12,16 @@ static int g_parse_errors=0;
 int  ys_parse_error_count(void){ return g_parse_errors; }
 void ys_parse_error_reset(void){ g_parse_errors=0; }
 static int g_parse_depth=0;
-#define YS_MAX_PARSE_DEPTH 2000
+static jmp_buf g_parse_jmp;
+static int g_has_parse_jmp=0;
+#define YS_MAX_PARSE_DEPTH 512
 static void parse_depth_enter(void){
     if(++g_parse_depth>YS_MAX_PARSE_DEPTH){
         extern char g_src_file[512];
         fflush(stdout);
         fprintf(stderr,"%s: syntax error: expression/statement nesting too deep (limit %d)\n",
                 g_src_file[0]?g_src_file:"[YS]", YS_MAX_PARSE_DEPTH);
+        if(g_has_parse_jmp) longjmp(g_parse_jmp,1);
         exit(2);
     }
 }
@@ -300,6 +304,7 @@ static Node *parse_primary_impl(Lexer *l){
         if(_ae_base + 1024 >= ARR_ELEM_POOL){     /* pool exhausted: writing on would overflow it */
             fflush(stdout);
             fprintf(stderr,"ys: too many array-literal elements in one program (limit %d)\n",ARR_ELEM_POOL);
+            if(g_has_parse_jmp) longjmp(g_parse_jmp,1);
             exit(2);
         }
         arr_elem_idx += 1024; /* reserve space */
@@ -355,13 +360,14 @@ static Node *parse_primary_impl(Lexer *l){
         for(int i=0;i<nl;i++) n->name[i+1]=nm.start[i];
         n->name[nl+1]=0;
         expect(l,TK_LPAREN);
-        static Node *args[16]; int argc=0;
+        int argc=0;
         while(!check(l,TK_RPAREN)&&!check(l,TK_EOF)){
-            args[argc++]=parse_expr(l);
+            Node *arg=parse_expr(l);
+            if(argc<16) n->arg_data[argc++]=arg;
             if(!match_tk(l,TK_COMMA)) break;
         }
         expect(l,TK_RPAREN);
-        n->args=(Node**)args; n->argc=argc; return n;
+        n->args=n->arg_data; n->argc=argc; return n;
     }
     /* match as expression — allows: let x = match val { ... } */
     if(t.kind==TK_MATCH){
@@ -848,12 +854,28 @@ static Node *parse_stmt_impl(Lexer *l){
 Node *parse_program(Lexer *l){
     Node *prog=alloc_node(ND_BLOCK);
     Node *tmp[256]; int cnt=0;
+    int saved_jmp = g_has_parse_jmp;
+    jmp_buf saved_buf;
+    if(saved_jmp) memcpy(&saved_buf, &g_parse_jmp, sizeof(jmp_buf));
+    g_parse_depth = 0;
+    g_has_parse_jmp = 1;
+    if(setjmp(g_parse_jmp) != 0){
+        g_parse_depth = 0;
+        g_parse_errors++;
+        g_has_parse_jmp = saved_jmp;
+        if(saved_jmp) memcpy(&g_parse_jmp, &saved_buf, sizeof(jmp_buf));
+        prog->stmts=NULL; prog->stmtc=0;
+        return prog;
+    }
     while(!check(l,TK_EOF)){
         while(check(l,TK_NL)||check(l,TK_SEMICOLON)) eat(l);
         if(check(l,TK_EOF)) break;
         if(cnt<256) tmp[cnt++]=parse_stmt(l);
+        else { eat(l); }
         while(check(l,TK_NL)||check(l,TK_SEMICOLON)) eat(l);
     }
+    g_has_parse_jmp = saved_jmp;
+    if(saved_jmp) memcpy(&g_parse_jmp, &saved_buf, sizeof(jmp_buf));
     Node **stmts=&stmt_pool[stmt_pool_idx];
     for(int i=0;i<cnt&&stmt_pool_idx<4095;i++) stmt_pool[stmt_pool_idx++]=tmp[i];
     prog->stmts=stmts; prog->stmtc=cnt;
@@ -863,11 +885,14 @@ Node *parse_program(Lexer *l){
 
 static int pool_save_idx=0;
 static int stmt_pool_save_idx=0;
+static int arr_elem_save_idx=0;
 void parser_pool_save(void){
     pool_save_idx=pool_idx;
     stmt_pool_save_idx=stmt_pool_idx;
+    arr_elem_save_idx=arr_elem_idx;
 }
 void parser_pool_restore(void){
     pool_idx=pool_save_idx;
     stmt_pool_idx=stmt_pool_save_idx;
+    arr_elem_idx=arr_elem_save_idx;
 }

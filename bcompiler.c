@@ -350,8 +350,19 @@ static void compile_call(Node *n){
     emit_byte((unsigned char)n->argc,n->line);
 }
 
+static int g_bcompile_depth = 0;
+static void compile_node_inner(Node *n);
 static void compile_node(Node *n){
     if(!n) return;
+    if(++g_bcompile_depth > 512){
+        if(CUR) CUR->had_error = 1;
+        g_bcompile_depth--;
+        return;
+    }
+    compile_node_inner(n);
+    g_bcompile_depth--;
+}
+static void compile_node_inner(Node *n){
     int line=n->line;
     switch(n->kind){
     case ND_INT:   emit_const(bc_int(n->ival),line); break;
@@ -371,6 +382,7 @@ static void compile_node(Node *n){
                     if(s[j]<'0'||s[j]>'9') all_digits=0;
                     j++; len++;
                 }
+                if(s[j] != '}') break;
                 if(len==0 || !all_digits){
                     fprintf(stderr,"[ys vm] string interpolation not yet supported at line %d — falling back\n",line);
                     CUR->had_error=1;
@@ -1018,6 +1030,7 @@ static void compile_stmt_list(Node **stmts, int count){
 }
 
 int bcompile_program(Node *prog, Chunk *out_chunk){
+    g_bcompile_depth = 0;
     chunk_init(out_chunk);
     g_temp_counter=0;
     g_bc_nimported=0;

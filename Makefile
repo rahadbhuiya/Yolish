@@ -67,6 +67,13 @@ debug: $(SRCS) yolish.h
 	$(CC) $(CFLAGS) $(SAN) -o ys_debug $(SRCS) $(LIBS)
 	@echo "Debug build: ./ys_debug"
 
+#  fuzz: build and run libFuzzer harness on lexer, parser, C emitter, and bytecode compiler
+FUZZ_SRCS = $(filter-out main.c,$(SRCS))
+fuzz: $(FUZZ_SRCS) fuzz/fuzz_ys.c yolish.h
+	clang -std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
+		-I. $(FUZZ_SRCS) fuzz/fuzz_ys.c $(LIBS) -o ys_fuzz
+	ASAN_OPTIONS=detect_leaks=0 ./ys_fuzz -max_total_time=15 -max_len=4096
+
 #  icons: generate PNG sizes + ICO from SVG 
 icons: $(ICONS_DIR)/logo.svg
 	$(RSVG) -w 16  -h 16  $(ICONS_DIR)/logo.svg -o $(ICONS_DIR)/logo_16.png
@@ -100,7 +107,7 @@ release: all windows
 
 #  clean 
 clean:
-	rm -f ys ys.exe ys_debug ys_icon.o *.o \
+	rm -f ys ys.exe ys_debug ys_fuzz ys_icon.o *.o \
 	      $(ICONS_DIR)/logo_*.png $(ICONS_DIR)/ys.ico
 
-.PHONY: all test test-asan tls debug icons windows release clean
+.PHONY: all test test-asan fuzz tls debug icons windows release clean
