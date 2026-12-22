@@ -353,8 +353,8 @@ static int ys_real_main(int argc,char **argv){
             const char *cc = getenv("CC");
             if(!cc || !cc[0]) cc = "cc";
             const char *inc1 = orig_cwd[0] ? orig_cwd : ".";
-            snprintf(cmd,sizeof(cmd),"%s -std=c11 -O2 -I\"%s\" -I. \"%s\" -lm -pthread -o \"%s\"",
-                     cc, inc1, tmp_c, outfile);
+            snprintf(cmd,sizeof(cmd),"%s -std=c11 -O2 -I\"%s/include\" -I\"%s\" -Iinclude -I. \"%s\" -lm -pthread -o \"%s\"",
+                     cc, inc1, inc1, tmp_c, outfile);
             int crc = system(cmd);
             remove(tmp_c);
             if(crc!=0){

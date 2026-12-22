@@ -1,6 +1,6 @@
-#include "../yolish.h"
-#include "../vm.h"
-#include "../bcompiler.h"
+#include "yolish.h"
+#include "vm.h"
+#include "bcompiler.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

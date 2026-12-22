@@ -217,7 +217,7 @@ char   *gc_alloc_str(int len);
 void    ys_print_val(Val v);
 extern int  g_assert_count; 
 
-/* ---- v2.49 hardening helpers ---------------------------------------- */
+/* Hardening & runtime helpers */
 /* Raise a catchable Yolish error from C code (sets g_throwing). Returns nil. */
 Val  ys_throw_msg(const char *msg);
 /* Single definition of == for every execution tier (interpreter, VM, assert_eq). */

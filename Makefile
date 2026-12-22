@@ -7,12 +7,19 @@ WINDRES   = x86_64-w64-mingw32-windres
 RSVG      = rsvg-convert
 CONVERT   = convert
 
-CFLAGS    = -std=c11 -Wall -O2
+CFLAGS    = -std=c11 -Wall -O2 -Iinclude
 SAN       = -fsanitize=address,undefined -fno-omit-frame-pointer -g
 
-SRCS      = lexer.c parser.c eval.c eval_builtins.c eval_http.c eval_chan.c net_runtime.c compiler.c c_emit.c \
-            elf_out.c pe_out.c macho_out.c formatter.c checker.c \
-            bytecode.c bcompiler.c vm.c main.c
+SRCS      = src/core/lexer.c src/core/parser.c src/core/formatter.c src/core/checker.c \
+            src/interp/eval.c src/interp/eval_builtins.c src/interp/builtins_json.c \
+            src/interp/builtins_tensor.c src/interp/eval_http.c src/interp/eval_chan.c \
+            src/interp/net_runtime.c \
+            src/codegen/compiler.c src/codegen/c_emit.c \
+            src/codegen/elf_out.c src/codegen/pe_out.c src/codegen/macho_out.c \
+            src/vm/bytecode.c src/vm/bcompiler.c src/vm/vm.c \
+            src/cli/main.c
+HEADERS   = include/yolish.h include/megh.h include/eval_internal.h include/net_runtime.h \
+            include/bytecode.h include/bcompiler.h include/vm.h
 # NOTE: compiler_net.c is NOT listed above on purpose (v2.34) -- it's
 # #include-d directly into compiler.c, not compiled as its own
 # translation unit. Adding it here would define every symbol in it
@@ -34,7 +41,7 @@ endif
 #  all: build for host OS 
 all: $(EXE)
 
-$(EXE): $(SRCS) yolish.h
+$(EXE): $(SRCS) $(HEADERS)
 	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LIBS)
 	@echo "Built: ./$(EXE)"
 
@@ -58,20 +65,20 @@ test-asan: debug
 #   and add e.g.:
 #     make tls CFLAGS="$(CFLAGS) -I$(brew --prefix openssl)/include" \
 #              LDFLAGS="-L$(brew --prefix openssl)/lib"
-tls: $(SRCS) yolish.h
+tls: $(SRCS) $(HEADERS)
 	$(CC) $(CFLAGS) -DYS_WITH_TLS $(LDFLAGS) -o $(EXE) $(SRCS) $(LIBS) -lssl -lcrypto
 	@echo "Built: ./$(EXE) (with TLS support — y.net.tls_* is live)"
 
 #  debug: address + UB sanitizers 
-debug: $(SRCS) yolish.h
+debug: $(SRCS) $(HEADERS)
 	$(CC) $(CFLAGS) $(SAN) -o ys_debug $(SRCS) $(LIBS)
 	@echo "Debug build: ./ys_debug"
 
 #  fuzz: build and run libFuzzer harness on lexer, parser, C emitter, and bytecode compiler
-FUZZ_SRCS = $(filter-out main.c,$(SRCS))
-fuzz: $(FUZZ_SRCS) fuzz/fuzz_ys.c yolish.h
+FUZZ_SRCS = $(filter-out src/cli/main.c,$(SRCS))
+fuzz: $(FUZZ_SRCS) fuzz/fuzz_ys.c $(HEADERS)
 	clang -std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
-		-I. $(FUZZ_SRCS) fuzz/fuzz_ys.c $(LIBS) -o ys_fuzz
+		-Iinclude $(FUZZ_SRCS) fuzz/fuzz_ys.c $(LIBS) -o ys_fuzz
 	ASAN_OPTIONS=detect_leaks=0 ./ys_fuzz -max_total_time=15 -max_len=4096
 
 #  icons: generate PNG sizes + ICO from SVG 

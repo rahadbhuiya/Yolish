@@ -7,7 +7,7 @@ static Node *parse_stmt(Lexer *l);
 static Node *parse_block(Lexer *l);
 static Node *parse_binop(Lexer *l, int min_prec);
 
-/* ---- syntax-error accounting + nesting guard (v2.49) ----------------- */
+/* Syntax-error accounting and nesting guard */
 static int g_parse_errors=0;
 int  ys_parse_error_count(void){ return g_parse_errors; }
 void ys_parse_error_reset(void){ g_parse_errors=0; }

@@ -49,6 +49,20 @@ void int_to_str(int64_t n, char *buf);
 Val eval_node(Node *n, Env *env);
 Val call_builtin(const char *name, Node **args, int argc, Env *env);
 Val eval_http_builtin(const char *name, Node **args, int argc, Env *env);
+Val ys_tensor_buf_builtin(const char *name, Node **args, int argc, Env *env, int *handled);
+Val ys_json_builtin(const char *name, Node **args, int argc, Env *env, int *handled);
 void ys_sqlite_query_row_cb(void *user_data, int ncol, char **vals, char **colnames);
+
+typedef struct {
+    char *data;
+    int   len;
+    int   cap;
+} YsStrBuf;
+
+void ys_sb_init(YsStrBuf *sb);
+void ys_sb_grow(YsStrBuf *sb, int need);
+void ys_sb_chr(YsStrBuf *sb, char c);
+void ys_sb_str(YsStrBuf *sb, const char *p);
+void ys_sb_free(YsStrBuf *sb);
 
 #endif

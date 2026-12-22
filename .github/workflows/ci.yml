@@ -14,12 +14,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build
-        run: |
-          gcc -std=c11 -Wall -O2 \
-            -o ys \
-            lexer.c parser.c eval.c eval_builtins.c eval_http.c eval_chan.c net_runtime.c compiler.c c_emit.c \
-            elf_out.c pe_out.c macho_out.c formatter.c checker.c \
-            bytecode.c bcompiler.c vm.c main.c -lm -pthread
+        run: make
 
       - name: Regression suite (tests/run.sh — interpreter + bytecode VM)
         run: sh tests/run.sh
@@ -185,11 +180,7 @@ jobs:
           # separate binary here just for this step.
           sudo apt-get update -qq
           sudo apt-get install -y -qq libsqlite3-dev
-          gcc -std=c11 -Wall -O2 -DYS_WITH_SQLITE \
-            -o ys_sqlite \
-            lexer.c parser.c eval.c eval_builtins.c eval_http.c eval_chan.c net_runtime.c compiler.c c_emit.c \
-            elf_out.c pe_out.c macho_out.c formatter.c checker.c \
-            bytecode.c bcompiler.c vm.c main.c -lm -lsqlite3
+          make EXE=ys_sqlite CFLAGS="-std=c11 -Wall -O2 -Iinclude -DYS_WITH_SQLITE" LIBS="-lm -pthread -lsqlite3"
 
           # Interpreter and VM: examples/db_examples/01_sqlite_basics.y
           # isn't swept by the generic "Run examples" step above (it
