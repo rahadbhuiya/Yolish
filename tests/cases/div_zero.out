@@ -1,0 +1,4 @@
+int div caught: division by zero
+int mod caught: modulo by zero
+float div caught: division by zero
+ok div -> 3

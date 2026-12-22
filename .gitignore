@@ -2,6 +2,7 @@ ys
 ys_debug
 *.o
 *.out
+!tests/cases/*.out
 .DS_Store
 ys_o2
 audit.log

@@ -1,0 +1,5 @@
+fs.read denied
+spawn denied
+grant denied
+fs.read again denied
+4
