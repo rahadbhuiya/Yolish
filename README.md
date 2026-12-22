@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v2.47-00e5ff?style=flat-square"/>
+  <img src="https://img.shields.io/badge/version-v2.49-00e5ff?style=flat-square"/>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20macOS-7b2fff?style=flat-square"/>
   <img src="https://img.shields.io/badge/compiler-x86--64%20native-00e5ff?style=flat-square"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL_v3_with_Exception-blue?style=flat-square"/></a>
@@ -21,7 +21,7 @@
 | | |
 |--|--|
 | **Author** | .Bhuiya |
-| **Version** | v2.47 |
+| **Version** | v2.49 |
 | **Extension** | `.y` |
 | **Compiler/Interpreter** | `ys` / `ys.exe` |
 | **Targets** | Linux ELF64 · Windows PE32+ · macOS Mach-O |
@@ -121,7 +121,8 @@ ys -c <file.y> --target macos   Compile → macOS Mach-O
 ys test <file.y>                Run test blocks
 ys fmt  <file.y>                Format source (prints to stdout)
 ys check <file.y>               Static check without running
-ys vm <file.y>                   Run via the bytecode VM (faster, full language coverage)
+ys vm <file.y>                   Run via the bytecode VM (faster; constructs it cannot compile fall back to the interpreter)
+ys --sandbox --grant fs.read <file.y>   Run with capability enforcement (see "Sandbox mode")
 ys --help                       Show help
 ```
 
@@ -235,7 +236,7 @@ fn fetch_and_save(url, path) { ... }
 | `for ch in string` character loop | Done |
 | `match` expression + guards + binding | Done |
 | **Enums** (`enum Direction { N S E W }`) | Done **v2.2** |
-| Arrays (dynamic, max 1024 elements, O(1) amortized push) | Done |
+| Arrays (dynamic, O(1) amortized push; array *literals* up to 1024 elements, `y.range` up to 10,000,000) | Done |
 | Strings (dynamic heap-allocated, unlimited size) | Done **v2.4** |
 | Structs + `impl` methods + `self` | Done |
 | Method chaining | Done |
@@ -320,13 +321,52 @@ fn fetch_and_save(url, path) { ... }
 
 ---
 
+## Sandbox mode
+
+By default a Yolish program can do anything the user running it can: `@cap(...)` annotations on
+functions are **advisory** (code can call `y.grant()` to grant itself any capability).
+
+For untrusted code use `--sandbox`. Every builtin that touches the outside world then needs a capability
+granted on the command line, and `y.grant()` is disabled:
+
+```sh
+ys --sandbox --grant fs.read,net.connect script.y
+```
+
+| Capability | Builtins |
+|---|---|
+| `fs.read` | `y.fs.read/exists/list/size/is_dir`, `y.bytes.read_file` |
+| `fs.write` | all other `y.fs.*`, `y.bytes.write_file` |
+| `process.spawn` | `process.*` (runs commands through the shell) |
+| `net.connect` / `net.listen` | `y.net.*`, `y.http.get/post` / `y.net.listen/accept/udp_bind`, `y.http.serve` |
+| `db` | `y.db.*` |
+| `env.read` / `env.write` | `y.env.get*` / `y.env.set/unset` |
+
+A denied call throws a catchable error (`capability denied: ...`). `--sandbox` is not a security boundary
+against a malicious *interpreter* bug; run untrusted code in an OS sandbox as well.
+
+## Known limitations
+
+- Strings are NUL-terminated: an embedded `\0` truncates the string (use `y.bytes` for binary data).
+- `"text" + 5` drops the number; use `"text" + y.str(5)` or interpolation `"{n}"`.
+- String interpolation results and `y.json.stringify/parse` strings are limited to 8 KiB and truncate silently.
+- Array literals hold at most 1024 elements (a clear error is reported); build larger arrays with `y.push` or `y.range`.
+- Values are 304 bytes each, so a 1,000,000-element array needs ~300 MB.
+- The native compiler (`ys -c`) supports a subset of the language and refuses to write a binary when it hits an unsupported construct.
+- The bytecode VM falls back to the interpreter for some constructs, and a `catch` variable used at *top level* is not visible in VM mode (inside functions it works).
+- A user function named like a builtin (`sum`, `len`, ...) is shadowed by the builtin.
+- `process.spawn` passes its argument to the shell; never build the command from untrusted input.
+
 ## Contributing
 
 Pull requests and issues are welcome! Please ensure all regression tests pass before submitting changes:
 
 ```bash
-make test
+make test        # regression suite: every case runs on the interpreter and the bytecode VM
+make test-asan   # same suite on an AddressSanitizer + UBSan build
 ```
+
+New bug fixes should come with a case in `tests/cases/` (`NAME.y` + expected stdout `NAME.out`; see the header of `tests/run.sh`).
 
 ---
 

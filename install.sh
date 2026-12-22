@@ -4,7 +4,8 @@
 
 set -e
 
-VERSION="v2.8"
+# Pin a release with YS_VERSION=v2.49 ; default is the latest published release.
+VERSION="${YS_VERSION:-latest}"
 REPO="rahadbhuiya/yolish"
 RAW="https://raw.githubusercontent.com/$REPO/master"
 
@@ -16,8 +17,8 @@ echo "=============================="
 OS=$(uname -s)
 
 case "$OS" in
-  Linux)  BINARY="ys-linux"  ;;
-  Darwin) BINARY="ys-macos"  ;;
+  Linux)  BINARY="ys-linux";  SUMS_NAME="SHA256SUMS-linux" ;;
+  Darwin) BINARY="ys-macos";  SUMS_NAME="SHA256SUMS-macos" ;;
   *)
     echo "Unsupported OS: $OS"
     echo "Please build from source: https://github.com/$REPO"
@@ -61,9 +62,41 @@ download() {
 }
 
 #  Step 1: Download ys binary 
-echo "[1/4] Downloading $BINARY..."
+echo "[1/4] Downloading $BINARY ($VERSION)..."
 DEST="$INSTALL_DIR/ys"
-download "https://github.com/$REPO/releases/download/$VERSION/$BINARY" "$DEST"
+if [ "$VERSION" = "latest" ]; then
+    BASE="https://github.com/$REPO/releases/latest/download"
+else
+    BASE="https://github.com/$REPO/releases/download/$VERSION"
+fi
+TMPDIR_YS=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_YS"' EXIT
+download "$BASE/$BINARY"    "$TMPDIR_YS/$BINARY"
+download "$BASE/$SUMS_NAME" "$TMPDIR_YS/SUMS"
+
+# Verify SHA-256 before the binary is ever made executable or moved into PATH.
+EXPECTED=$(awk -v f="$BINARY" '$2==f || $2=="*"f {print $1; exit}' "$TMPDIR_YS/SUMS")
+if [ -z "$EXPECTED" ]; then
+    echo "Error: no checksum for $BINARY in $SUMS_NAME - refusing to install."
+    exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL=$(sha256sum "$TMPDIR_YS/$BINARY" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL=$(shasum -a 256 "$TMPDIR_YS/$BINARY" | awk '{print $1}')
+else
+    echo "Error: sha256sum or shasum is required to verify the download."
+    exit 1
+fi
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+    echo "Error: checksum mismatch for $BINARY"
+    echo "  expected $EXPECTED"
+    echo "  got      $ACTUAL"
+    echo "Refusing to install."
+    exit 1
+fi
+echo "      SHA-256 verified"
+cp "$TMPDIR_YS/$BINARY" "$DEST"
 chmod +x "$DEST"
 echo "      Installed: $DEST"
 

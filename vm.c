@@ -7,8 +7,8 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define STACK_MAX   4096
-#define FRAMES_MAX  256
+#define STACK_MAX   65536
+#define FRAMES_MAX  4096
 #define MAX_GLOBALS 1024
 
 typedef struct {
@@ -50,14 +50,37 @@ static Val vm_thrown_to_catch_val(Val thrown){
     } else {
         snprintf(buf,sizeof(buf),"err");
     }
-    Val r=make_nil();
-    r.type=YS_STR;
-    int len=(int)strlen(buf);
-    char *heap=(char*)malloc((size_t)len+1);
-    memcpy(heap,buf,(size_t)len+1);
-    r.sval=heap; r.slen=len;
-    return r;
+    return make_str(buf);   /* GC-tracked copy (was a bare malloc that leaked on every caught error) */
 }
+
+extern char g_src_file[512];
+/* Unwind to the innermost try/catch. Returns 0 when nothing catches it
+   (an uncaught error is reported and fails the run — it used to be silent). */
+static int vm_throw_value(Val thrown, CallFrame **fp){
+    if(try_depth<=0){
+        Val m=vm_thrown_to_catch_val(thrown);
+        fflush(stdout);
+        fprintf(stderr,"%s: uncaught error: %s\n",g_src_file[0]?g_src_file:"[ys vm]",
+                m.type==YS_STR&&m.sval?m.sval:"(struct)");
+        vm_had_runtime_error=1;
+        return 0;
+    }
+    TryHandler th=try_handlers[--try_depth];
+    vm_frame_count=th.frame_count;
+    CallFrame *frame=&vm_frames[vm_frame_count-1];
+    frame->chunk=th.catch_chunk;
+    frame->ip=th.catch_ip;
+    vm_sp=th.stack_sp;
+    if(th.has_catch_var){
+        frame->slots[th.catch_var_slot]=vm_thrown_to_catch_val(thrown);
+        vm_sp=th.stack_sp+1;
+    }
+    *fp=frame;
+    return 1;
+}
+/* Errors raised by C helpers / builtins / interpreted closures arrive via g_throwing. */
+#define VM_CHECK_THROW() do{ if(g_throwing){ g_throwing=0; \
+    if(!vm_throw_value(g_throw_val,&frame)) return VM_RUNTIME_ERROR; } }while(0)
 
 /*  stack primitives  */
 
@@ -100,22 +123,7 @@ Val *vm_global_lookup_public(const char *name){
 
 static int is_truthy(Val v){ return val_bool(v); }
 
-static int vals_equal(Val a, Val b){
-    if(a.type!=b.type){
-        /* allow int/float cross-comparison, matching eval.c's ND_BINOP */
-        if((a.type==YS_INT&&b.type==YS_FLOAT)||(a.type==YS_FLOAT&&b.type==YS_INT))
-            return val_float(a)==val_float(b);
-        return 0;
-    }
-    switch(a.type){
-        case YS_INT:   return a.ival==b.ival;
-        case YS_FLOAT: return a.fval==b.fval;
-        case YS_BOOL:  return a.bval==b.bval;
-        case YS_STR:   return strcmp(a.sval?a.sval:"", b.sval?b.sval:"")==0;
-        case YS_NIL:   return 1;
-        default:       return 0; /* arrays/structs: reference semantics, not deep-eq here */
-    }
-}
+static int vals_equal(Val a, Val b){ return ys_vals_equal(a,b); }   /* one shared definition of == */
 
 /*  binary arithmetic (mirrors eval.c's TK_PLUS/MINUS/... handling,
    including string concatenation on '+')  */
@@ -140,16 +148,25 @@ static void vm_binop(OpCode op){
     int use_float = (a.type==YS_FLOAT||b.type==YS_FLOAT);
 
     switch(op){
-        case OP_ADD: vm_push(use_float?make_float(val_float(a)+val_float(b)):make_int(val_int(a)+val_int(b))); return;
-        case OP_SUB: vm_push(use_float?make_float(val_float(a)-val_float(b)):make_int(val_int(a)-val_int(b))); return;
-        case OP_MUL: vm_push(use_float?make_float(val_float(a)*val_float(b)):make_int(val_int(a)*val_int(b))); return;
+        case OP_ADD: vm_push(use_float?make_float(val_float(a)+val_float(b)):make_int(ys_add(val_int(a),val_int(b)))); return;
+        case OP_SUB: vm_push(use_float?make_float(val_float(a)-val_float(b)):make_int(ys_sub(val_int(a),val_int(b)))); return;
+        case OP_MUL: vm_push(use_float?make_float(val_float(a)*val_float(b)):make_int(ys_mul(val_int(a),val_int(b)))); return;
         case OP_DIV:
-            if(use_float) vm_push(make_float(val_float(b)!=0.0?val_float(a)/val_float(b):0.0));
-            else          vm_push(make_int(val_int(b)!=0?val_int(a)/val_int(b):0));
+            if(use_float){
+                if(val_float(b)==0.0){ ys_throw_msg("division by zero"); vm_push(make_nil()); return; }
+                vm_push(make_float(val_float(a)/val_float(b)));
+            } else {
+                int64_t d=val_int(b);
+                if(d==0){ ys_throw_msg("division by zero"); vm_push(make_nil()); return; }
+                vm_push(make_int(d==-1?ys_neg(val_int(a)):val_int(a)/d));
+            }
             return;
-        case OP_MOD:
-            vm_push(make_int(val_int(b)!=0?val_int(a)%val_int(b):0));
+        case OP_MOD: {
+            int64_t d=val_int(b);
+            if(d==0){ ys_throw_msg("modulo by zero"); vm_push(make_nil()); return; }
+            vm_push(make_int(d==-1?0:val_int(a)%d));
             return;
+        }
         case OP_EQ:  vm_push(make_bool(vals_equal(a,b))); return;
         case OP_NEQ: vm_push(make_bool(!vals_equal(a,b))); return;
         case OP_LT:
@@ -173,8 +190,8 @@ static void vm_binop(OpCode op){
         case OP_BAND: vm_push(make_int(val_int(a) &  val_int(b))); return;
         case OP_BOR:  vm_push(make_int(val_int(a) |  val_int(b))); return;
         case OP_BXOR: vm_push(make_int(val_int(a) ^  val_int(b))); return;
-        case OP_SHL:  vm_push(make_int(val_int(a) << (val_int(b)&63))); return;
-        case OP_SHR:  vm_push(make_int(val_int(a) >> (val_int(b)&63))); return;
+        case OP_SHL:  vm_push(make_int(ys_shl(val_int(a),val_int(b)))); return;
+        case OP_SHR:  vm_push(make_int(ys_shr(val_int(a),val_int(b)))); return;
         default: fprintf(stderr,"[ys vm] bad binop opcode %d\n",(int)op); vm_had_runtime_error=1;
     }
 }
@@ -209,11 +226,11 @@ static VMResult run(void){
             case OP_EQ: case OP_NEQ: case OP_LT: case OP_GT: case OP_LE: case OP_GE:
             case OP_AND: case OP_OR:
             case OP_BAND: case OP_BOR: case OP_BXOR: case OP_SHL: case OP_SHR:
-                vm_binop((OpCode)op); break;
+                vm_binop((OpCode)op); VM_CHECK_THROW(); break;
 
             case OP_NEG: {
                 Val a=vm_pop();
-                vm_push(a.type==YS_FLOAT?make_float(-a.fval):make_int(-a.ival));
+                vm_push(a.type==YS_FLOAT?make_float(-a.fval):make_int(ys_neg(a.ival)));
                 break;
             }
             case OP_NOT: { Val a=vm_pop(); vm_push(make_bool(!is_truthy(a))); break; }
@@ -269,6 +286,7 @@ static VMResult run(void){
                     Val result=call_closure_public(fd, ce, args, na);
                     vm_sp -= (argc+1); /* drop args + callee, same as the FnProto path's OP_RETURN */
                     vm_push(result);
+                    VM_CHECK_THROW();
                     break;
                 }
                 FnProto *proto=(FnProto*)callee.fn_node;
@@ -338,20 +356,7 @@ static VMResult run(void){
             }
             case OP_THROW: {
                 Val thrown=vm_pop();
-                if(try_depth<=0){
-                   
-                    return VM_OK;
-                }
-                TryHandler th=try_handlers[--try_depth];
-                vm_frame_count=th.frame_count;
-                frame=&vm_frames[vm_frame_count-1];
-                frame->chunk=th.catch_chunk;
-                frame->ip=th.catch_ip;
-                vm_sp=th.stack_sp;
-                if(th.has_catch_var){
-                    frame->slots[th.catch_var_slot]=vm_thrown_to_catch_val(thrown);
-                    vm_sp=th.stack_sp+1;
-                }
+                if(!vm_throw_value(thrown,&frame)) return VM_RUNTIME_ERROR;
                 break;
             }
 
@@ -365,6 +370,7 @@ static VMResult run(void){
                 Val recv=vm_pop();
                 Val result=call_method_public(recv,mname,args,na);
                 vm_push(result);
+                VM_CHECK_THROW();
                 break;
             }
 
@@ -402,7 +408,10 @@ static VMResult run(void){
             case OP_INDEX_SET: {
                 Val val=vm_pop(); Val idxv=vm_pop(); Val base=vm_pop();
                 int idx=(int)val_int(idxv);
-                if(base.type==YS_ARR && idx>=0 && idx<base.arr_len) base.arr_data[idx]=val;
+                if(base.type==YS_ARR){
+                    if(idx<0||idx>=base.arr_len){ ys_throw_msg("index out of range"); VM_CHECK_THROW(); break; }
+                    base.arr_data[idx]=val;
+                }
                 vm_push(val);
                 break;
             }
@@ -421,17 +430,13 @@ static VMResult run(void){
                 strncpy(v.struct_name, sname?sname:"", 31);
                 v.field_count = fcount;
                 v.field_vals  = alloc_arr(fcount > 0 ? fcount : 1);
-                /* Allocate field names with malloc — small, bounded cost.
-                   (Not GC-tracked yet; future work to add gc_mark_str support.) */
-                char (*fnames)[32] = (char(*)[32])malloc((size_t)(fcount>0?fcount:1) * 32);
-                v.field_names = fnames;
+                /* Field-name table: shared per layout (was a malloc per instance that leaked). */
+                const char *fn_ptrs[8];
+                for(int i=0;i<fcount;i++) fn_ptrs[i]=frame->chunk->constants[fidxs[i]].sval;
+                v.field_names = ys_intern_names(fn_ptrs,fcount);
                 /* Pop field values: they were pushed field[0]..field[N-1] so
                    field[N-1] is on top. Fill in reverse. */
-                for(int i = fcount-1; i >= 0; i--){
-                    v.field_vals[i] = vm_pop();
-                    const char *fn = frame->chunk->constants[fidxs[i]].sval;
-                    snprintf(fnames[i], 32, "%s", fn ? fn : "");
-                }
+                for(int i = fcount-1; i >= 0; i--) v.field_vals[i] = vm_pop();
                 vm_push(v);
                 break;
             }
@@ -488,6 +493,7 @@ static VMResult run(void){
                 for(int i=n-1;i>=0;i--) argv[i]=vm_pop();
                 Val result=call_builtin_public(name, argv, n);
                 vm_push(result);
+                VM_CHECK_THROW();
                 break;
             }
             case OP_PRINT:   { Val v=vm_pop(); ys_print_val(v); break; }
@@ -524,7 +530,7 @@ static VMResult run(void){
 }
 
 VMResult vm_interpret(Node *prog){
-    Chunk top;
+    static Chunk top;   /* static: the compiled program lives for the whole run (no leak report, no dangling frame->chunk) */
     if(!bcompile_program(prog,&top)) return VM_COMPILE_ERROR;
 
     vm_sp=0; vm_frame_count=0; global_count=0; vm_had_runtime_error=0; try_depth=0;

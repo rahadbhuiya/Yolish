@@ -81,13 +81,19 @@ Token lex_next(Lexer *l){
 
     /* number */
     if(is_digit(s[*p])){
-        int64_t v=0; int start=*p;
-        while(*p<end&&is_digit(s[*p])){v=v*10+(s[*p]-'0');(*p)++;}
+        int64_t v=0; int start=*p; double dv=0.0; int ovf=0;
+        while(*p<end&&is_digit(s[*p])){
+            int dg=s[*p]-'0';
+            dv=dv*10.0+dg;
+            if(!ovf){ if(v>(INT64_MAX-dg)/10) ovf=1; else v=v*10+dg; }  /* no signed overflow (UB) */
+            (*p)++;
+        }
         if(*p<end&&s[*p]=='.'&&(*p+1>=end||s[*p+1]!='.')&&(*p+1<end&&s[*p+1]>='0'&&s[*p+1]<='9')){
             (*p)++; double frac=0.0, div=1.0;
             while(*p<end&&is_digit(s[*p])){frac=frac*10+(s[*p]-'0');div*=10;(*p)++;}
-            t.kind=TK_FLOAT; t.fval=(double)v + frac/div;
-        } else { t.kind=TK_INT; t.ival=v; }
+            t.kind=TK_FLOAT; t.fval=(ovf?dv:(double)v) + frac/div;
+        } else if(ovf){ t.kind=TK_FLOAT; t.fval=dv; }   /* literal too big for int64 -> float */
+        else { t.kind=TK_INT; t.ival=v; }
         t.len=*p-start; return t;
     }
 

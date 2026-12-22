@@ -1,0 +1,71 @@
+#!/bin/sh
+# Yolish regression suite.
+#   tests/cases/NAME.y    program
+#   tests/cases/NAME.out  expected stdout (exact)
+# Optional header comments at the top of NAME.y:
+#   -- tiers: interp vm     which execution tiers to run (default: both)
+#   -- flags: --sandbox     extra command-line flags
+#   -- rc: 2                expected exit status (default 0)
+# Usage:  sh tests/run.sh            (uses ./ys)
+#         YS=./ys_debug sh tests/run.sh   (sanitizer build)
+YS=${YS:-./ys}
+DIR=$(dirname "$0")/cases
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+pass=0; fail=0
+
+check() {  # name tier expected_rc expected_out_file cmd...
+    name=$1; tier=$2; want_rc=$3; want_out=$4; shift 4
+    [ -f "$want_out" ] || want_out=/dev/null   # a missing .out means "no stdout" (empty files do not survive patches)
+    timeout 120 "$@" >"$TMP/out" 2>"$TMP/err" </dev/null
+    got_rc=$?
+    if [ "$got_rc" != "$want_rc" ]; then
+        echo "FAIL  $name [$tier]: exit status $got_rc, expected $want_rc"; sed 's/^/      stderr: /' "$TMP/err" | head -5
+        fail=$((fail+1)); return
+    fi
+    if ! cmp -s "$TMP/out" "$want_out"; then
+        echo "FAIL  $name [$tier]: stdout differs"; diff "$want_out" "$TMP/out" | head -8 | sed 's/^/      /'
+        fail=$((fail+1)); return
+    fi
+    if grep -qE "ERROR: AddressSanitizer|runtime error:|ERROR: LeakSanitizer" "$TMP/err"; then
+        echo "FAIL  $name [$tier]: sanitizer report"; grep -m3 -E "AddressSanitizer|runtime error|LeakSanitizer" "$TMP/err" | sed 's/^/      /'
+        fail=$((fail+1)); return
+    fi
+    pass=$((pass+1))
+}
+
+for f in "$DIR"/*.y; do
+    name=$(basename "$f" .y)
+    tiers=$(sed -n 's/^-- tiers: *//p' "$f" | head -1); [ -z "$tiers" ] && tiers="interp vm"
+    flags=$(sed -n 's/^-- flags: *//p' "$f" | head -1)
+    rc=$(sed -n 's/^-- rc: *//p' "$f" | head -1);       [ -z "$rc" ] && rc=0
+    for tier in $tiers; do
+        if [ "$tier" = vm ]; then check "$name" vm "$rc" "${f%.y}.out" $YS $flags vm "$f"
+        else                      check "$name" interp "$rc" "${f%.y}.out" $YS $flags "$f"; fi
+    done
+done
+
+# --- sources larger than 1 MiB used to be truncated silently
+{ echo 'y.println("big-ok")'; awk 'BEGIN{for(i=0;i<40000;i++) print "-- padding padding padding padding"}'; echo 'y.println("big-end")'; } >"$TMP/big.y"
+printf 'big-ok\nbig-end\n' >"$TMP/big.out"
+[ "$(wc -c <"$TMP/big.y")" -gt 1048576 ] || { echo "FAIL  test setup: big.y is not > 1 MiB"; exit 1; }
+check big_source interp 0 "$TMP/big.out" $YS "$TMP/big.y"
+check big_source vm     0 "$TMP/big.out" $YS vm "$TMP/big.y"
+
+# --- an array literal with > 1024 elements used to hang the parser (and overflow its pool)
+{ printf 'let a = ['; awk 'BEGIN{for(i=0;i<1500;i++) printf "%d,", i}'; printf '0]\ny.println(y.len(a))\n'; } >"$TMP/biglit.y"
+: >"$TMP/empty0.out"
+check array_literal_limit interp 2 "$TMP/empty0.out" $YS "$TMP/biglit.y"
+printf '1001\n' >"$TMP/lit1000.out"
+{ printf 'let a = ['; awk 'BEGIN{for(i=0;i<1000;i++) printf "%d,", i}'; printf '0]\ny.println(y.len(a))\n'; } >"$TMP/lit1000.y"
+check array_literal_1000 interp 0 "$TMP/lit1000.out" $YS "$TMP/lit1000.y"
+
+# --- `ys check` must fail on a syntax error and pass on a clean file
+: >"$TMP/empty.out"
+check check_syntax_error check 1 "$TMP/empty.out" $YS check "$DIR/parse_error.y"
+printf 'y.println(1)\n' >"$TMP/ok.y"
+printf 'No issues found.\n' >"$TMP/ok.out"
+check check_clean_file   check 0 "$TMP/ok.out" $YS check "$TMP/ok.y"
+
+echo "$pass passed, $fail failed"
+[ "$fail" -eq 0 ]

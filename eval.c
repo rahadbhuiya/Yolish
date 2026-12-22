@@ -83,7 +83,8 @@ Val *gc_alloc(int n){
     if(n<=0) n=1;
     GCNode *node=(GCNode*)calloc(1, sizeof(GCNode) + (size_t)n*sizeof(Val));
     if(!node){
-        return (Val*)calloc(n, sizeof(Val));
+        fprintf(stderr,"ys: out of memory (requested %d values)\n",n);
+        exit(70);
     }
     node->magic  = GC_MAGIC;
     node->marked = 0;
@@ -224,11 +225,43 @@ static void gc_maybe(void){
 Val *alloc_arr(int n){ return gc_alloc(n); }
 Val *alloc_fld(int n){ return gc_alloc(n); }
 char (*alloc_nm(int n))[32]{
+    if(n<=0) n=1;
     ys_eval_lock();
-    if(nmidx+n>=512){ ys_eval_unlock(); return nmpool; }
-    char (*p)[32]=&nmpool[nmidx]; nmidx+=n;
+    if(nmidx+n<512){
+        char (*p)[32]=&nmpool[nmidx]; nmidx+=n;
+        ys_eval_unlock();
+        return p;
+    }
     ys_eval_unlock();
-    return p;
+    /* pool exhausted: fall back to the heap. (Returning the pool start here used to make every
+       later struct overwrite the field names of the earlier ones.) */
+    char (*q)[32]=(char(*)[32])calloc((size_t)n,32);
+    if(!q){ fprintf(stderr,"ys: out of memory (field names)\n"); exit(70); }
+    return q;
+}
+
+/* Every instance of a struct layout has identical field names, so share one table per layout
+   instead of burning pool space per instance. */
+#define YS_MAX_LAYOUTS 1024
+static struct { int n; char (*names)[32]; } g_layouts[YS_MAX_LAYOUTS];
+static int g_nlayouts=0;
+char (*ys_intern_names(const char **names,int n))[32]{
+    if(n<=0) n=0;
+    ys_eval_lock();
+    for(int l=0;l<g_nlayouts;l++){
+        if(g_layouts[l].n!=n) continue;
+        int same=1;
+        for(int i=0;i<n&&same;i++) if(strncmp(g_layouts[l].names[i],names[i]?names[i]:"",31)!=0) same=0;
+        if(same){ char (*r)[32]=g_layouts[l].names; ys_eval_unlock(); return r; }
+    }
+    ys_eval_unlock();
+    char (*t)[32]=(char(*)[32])calloc((size_t)(n>0?n:1),32);
+    if(!t){ fprintf(stderr,"ys: out of memory (field names)\n"); exit(70); }
+    for(int i=0;i<n;i++){ const char *s=names[i]?names[i]:""; int k=0; while(s[k]&&k<31){ t[i][k]=s[k]; k++; } t[i][k]=0; }
+    ys_eval_lock();
+    if(g_nlayouts<YS_MAX_LAYOUTS){ g_layouts[g_nlayouts].n=n; g_layouts[g_nlayouts].names=t; g_nlayouts++; }
+    ys_eval_unlock();
+    return t;
 }
 
 Env *env_new(Env *parent){
@@ -366,9 +399,9 @@ int val_bool(Val v){
 
 void int_to_str(int64_t n,char *buf){
     if(n==0){buf[0]='0';buf[1]=0;return;}
-    int neg=0; if(n<0){neg=1;n=-n;}
+    int neg=0; uint64_t un=(uint64_t)n; if(n<0){neg=1;un=0-un;}   /* safe for INT64_MIN */
     char tmp[24]; int i=0;
-    while(n>0){tmp[i++]=(char)('0'+n%10);n/=10;}
+    while(un>0){tmp[i++]=(char)('0'+un%10);un/=10;}
     int j=0; if(neg)buf[j++]='-';
     while(i>0) { buf[j++]=tmp[--i]; } buf[j]=0;
 }
@@ -442,6 +475,77 @@ int cap_is_granted(const char *name){
 _Thread_local int g_throwing=0;
 _Thread_local char g_throw_msg[512];
 _Thread_local Val g_throw_val;
+
+/* Raise a catchable error from C. Callers `return ys_throw_msg(...)` (nil). */
+Val ys_throw_msg(const char *msg){
+    snprintf(g_throw_msg,sizeof(g_throw_msg),"%s",msg?msg:"error");
+    g_throw_val=make_err(g_throw_msg);
+    g_throwing=1;
+    return make_nil();
+}
+
+/* One definition of `==` shared by the interpreter, the VM and assert_eq.
+   (The interpreter used to compare everything via val_int(): 1.5==1.2 was true,
+   nil==0 was true and any two arrays were equal.) */
+int ys_vals_equal(Val a, Val b){
+    if(a.type!=b.type){
+        if((a.type==YS_INT&&b.type==YS_FLOAT)||(a.type==YS_FLOAT&&b.type==YS_INT))
+            return val_float(a)==val_float(b);
+        return 0;
+    }
+    switch(a.type){
+        case YS_NIL:   return 1;
+        case YS_INT:   if(a.ival!=b.ival) return 0;
+                       if(a.sval&&b.sval&&a.sval[0]&&b.sval[0]) return strcmp(a.sval,b.sval)==0; /* enum tag */
+                       return 1;
+        case YS_FLOAT: return a.fval==b.fval;
+        case YS_BOOL:  return a.bval==b.bval;
+        case YS_STR:
+        case YS_ERR:   return strcmp(a.sval?a.sval:"",b.sval?b.sval:"")==0;
+        case YS_FN:    return a.fn_node==b.fn_node&&a.fn_env==b.fn_env;
+        case YS_ARR:
+            if(a.arr_len!=b.arr_len) return 0;
+            if(a.arr_data==b.arr_data) return 1;
+            for(int i=0;i<a.arr_len;i++) if(!ys_vals_equal(a.arr_data[i],b.arr_data[i])) return 0;
+            return 1;
+        case YS_STRUCT:
+            if(strcmp(a.struct_name,b.struct_name)!=0||a.field_count!=b.field_count) return 0;
+            for(int i=0;i<a.field_count;i++){
+                if(strcmp(a.field_names[i],b.field_names[i])!=0) return 0;
+                if(!ys_vals_equal(a.field_vals[i],b.field_vals[i])) return 0;
+            }
+            return 1;
+        default:       return 0;
+    }
+}
+
+/* Imported/module sources must outlive their parse (the AST is kept for the whole run).
+   Keep them in a registry so they are tracked, never leaked, and never truncated. */
+static char **g_kept_srcs=NULL; static int g_kept_n=0, g_kept_cap=0;
+static void ys_keep_src(char *p){
+    if(g_kept_n==g_kept_cap){
+        int nc=g_kept_cap?g_kept_cap*2:16;
+        char **nb=(char**)realloc(g_kept_srcs,(size_t)nc*sizeof(char*));
+        if(!nb) return;
+        g_kept_srcs=nb; g_kept_cap=nc;
+    }
+    g_kept_srcs[g_kept_n++]=p;
+}
+/* Read a whole file; NULL on failure. Caller registers it with ys_keep_src(). */
+static char *ys_slurp(FILE *f,int *out_len){
+    size_t cap=65536,len=0; char *buf=(char*)malloc(cap); if(!buf) return NULL;
+    for(;;){
+        if(len+32768+1>cap){ cap*=2; char *nb=(char*)realloc(buf,cap); if(!nb){ free(buf); return NULL; } buf=nb; }
+        size_t r=fread(buf+len,1,cap-len-1,f); if(r==0) break; len+=r;
+    }
+    buf[len]=0; *out_len=(int)len; return buf;
+}
+
+/* Recursion guard: the interpreter recurses on the C stack. */
+static _Thread_local int g_call_depth=0;
+#define CALL_GUARD_ENTER() do{ if(g_call_depth>=YS_MAX_CALL_DEPTH){ \
+    return ys_throw_msg("maximum call depth exceeded (infinite recursion?)"); } g_call_depth++; }while(0)
+#define CALL_GUARD_LEAVE() (g_call_depth--)
 _Thread_local int g_breaking=0;
 _Thread_local int g_continuing=0;
 int g_assert_count=0;
@@ -512,7 +616,7 @@ void ys_error(int line, int col, const char *msg){
     buf[n++]=' ';
     for(int i=0;msg[i]&&n<500;i++) buf[n++]=msg[i];
     buf[n++]='\n'; buf[n]=0;
-    ys_print(buf);
+    fflush(stdout); fputs(buf,stderr);
 }
 
 /*  struct registry  */
@@ -639,8 +743,10 @@ static Val call_module_fn(Val *fv2, Node *n, Env *env){
     g_returning=0;
     int saved=envidx;
     static Val _mod_result;
+    CALL_GUARD_ENTER();
     { Val _tmp=eval_block(fd->body,fe);
       memcpy(&_mod_result,&_tmp,sizeof(Val)); }
+    CALL_GUARD_LEAVE();
     env_restore(saved);
     if(g_returning){ memcpy(&_mod_result,&g_return_val,sizeof(Val)); }
     g_returning=0;
@@ -741,9 +847,11 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
            
             Val arr=eval_node(n->left->left,env);
             Val idx=eval_node(n->left->right,env);
-            int i=(int)val_int(idx);
-            if(arr.type==YS_ARR&&arr.arr_data&&i>=0&&i<arr.arr_len)
-                arr.arr_data[i]=v;
+            int64_t i64=val_int(idx);
+            if(arr.type==YS_ARR){
+                if(!arr.arr_data||i64<0||i64>=arr.arr_len) return ys_throw_msg("index out of range");
+                arr.arr_data[i64]=v;
+            }
             if(n->left->left->kind==ND_IDENT)
                 env_set(env,n->left->left->name,arr);
         } else if(n->left&&n->left->kind==ND_DOT){
@@ -898,14 +1006,11 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
         v.struct_name[ni]=0;
         v.field_count=n->argc;
         v.field_vals=alloc_fld(n->argc);
-        v.field_names=alloc_nm(n->argc);
-        for(int i=0;i<n->argc;i++){
-            int fi=0;
-            const char *fn=n->field_names[i];
-            while(fn[fi]&&fi<31){v.field_names[i][fi]=fn[fi];fi++;}
-            v.field_names[i][fi]=0;
-            v.field_vals[i]=eval_node(n->args[i],env);
+        {   const char *nm[64]; int nn=n->argc<64?n->argc:64;
+            for(int i=0;i<nn;i++) nm[i]=n->field_names[i];
+            v.field_names=ys_intern_names(nm,nn);
         }
+        for(int i=0;i<n->argc;i++) v.field_vals[i]=eval_node(n->args[i],env);
         return v;
     }
 
@@ -958,25 +1063,26 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
                 r.slen=llen+rlen;
                 return r;
             }
-            return use_f?make_float(val_float(L)+val_float(R)):make_int(val_int(L)+val_int(R));
+            return use_f?make_float(val_float(L)+val_float(R)):make_int(ys_add(val_int(L),val_int(R)));
         case TK_MINUS:
             return use_f?make_float(val_float(L)-val_float(R))
-                        :make_int(val_int(L)-val_int(R));
+                        :make_int(ys_sub(val_int(L),val_int(R)));
         case TK_STAR:
             return use_f?make_float(val_float(L)*val_float(R))
-                        :make_int(val_int(L)*val_int(R));
-        case TK_SLASH:{int64_t d=val_int(R);
-            return use_f?make_float(val_float(R)!=0.0?val_float(L)/val_float(R):0.0)
-                        :make_int(d?val_int(L)/d:0);}
-        case TK_PERCENT:{int64_t d=val_int(R);return make_int(d?val_int(L)%d:0);}
-        case TK_EQEQ:
-            if(L.type==YS_STR&&R.type==YS_STR)
-                return make_bool(strcmp_u(L.sval,R.sval)==0);
-            return make_bool(val_int(L)==val_int(R));
-        case TK_NEQ:
-            if(L.type==YS_STR&&R.type==YS_STR)
-                return make_bool(strcmp_u(L.sval,R.sval)!=0);
-            return make_bool(val_int(L)!=val_int(R));
+                        :make_int(ys_mul(val_int(L),val_int(R)));
+        case TK_SLASH:{
+            if(use_f){ double dd=val_float(R); if(dd==0.0) return ys_throw_msg("division by zero");
+                       return make_float(val_float(L)/dd); }
+            int64_t d=val_int(R);
+            if(d==0)  return ys_throw_msg("division by zero");
+            if(d==-1) return make_int(ys_neg(val_int(L)));      /* INT64_MIN / -1 traps (SIGFPE) on x86 */
+            return make_int(val_int(L)/d);}
+        case TK_PERCENT:{int64_t d=val_int(R);
+            if(d==0)  return ys_throw_msg("modulo by zero");
+            if(d==-1) return make_int(0);
+            return make_int(val_int(L)%d);}
+        case TK_EQEQ: return make_bool(ys_vals_equal(L,R));
+        case TK_NEQ:  return make_bool(!ys_vals_equal(L,R));
         case TK_LT:
             if(L.type==YS_STR&&R.type==YS_STR) return make_bool(strcmp_u(L.sval,R.sval)<0);
             return make_bool(use_f?val_float(L)<val_float(R):val_int(L)<val_int(R));
@@ -994,8 +1100,8 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
         case TK_AMP:   return make_int(val_int(L) &  val_int(R));
         case TK_PIPE:  return make_int(val_int(L) |  val_int(R));
         case TK_CARET: return make_int(val_int(L) ^  val_int(R));
-        case TK_SHL:   return make_int(val_int(L) << (val_int(R)&63));
-        case TK_SHR:   return make_int(val_int(L) >> (val_int(R)&63));
+        case TK_SHL:   return make_int(ys_shl(val_int(L),val_int(R)));
+        case TK_SHR:   return make_int(ys_shr(val_int(L),val_int(R)));
         default: return make_nil();
         }
     }
@@ -1003,7 +1109,7 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
     case ND_UNOP:{
         Val v=eval_node(n->left,env);
         if(n->op==TK_MINUS)
-            return v.type==YS_FLOAT?make_float(-v.fval):make_int(-val_int(v));
+            return v.type==YS_FLOAT?make_float(-v.fval):make_int(ys_neg(val_int(v)));
         if(n->op==TK_BANG) return make_bool(!val_bool(v));
         if(n->op==TK_TILDE) return make_int(~val_int(v));
         return v;
@@ -1304,7 +1410,9 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
                         }
                         g_returning=0; g_breaking=0; g_continuing=0;
                         int saved=envidx;
+                        CALL_GUARD_ENTER();
                         Val result=eval_block(fd->body,fe);
+                        CALL_GUARD_LEAVE();
                         env_restore(saved);
                         if(g_returning){ memcpy(&result,&g_return_val,sizeof(Val)); }
                         g_returning=0;
@@ -1396,7 +1504,9 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
             g_continuing=0;
             /* don't reset g_throwing — let it propagate to try/catch */
             if(fn_def->type[0]) g_ann_depth++;
+            CALL_GUARD_ENTER();
             Val result=eval_block(fn_def->body,fe);
+            CALL_GUARD_LEAVE();
             if(fn_def->type[0]) g_ann_depth--;
             if(!g_throwing) g_returning=0; /* preserve throw signal */
             return result;
@@ -1406,7 +1516,6 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
 
     case ND_MODULE:{
         /* import "file.y" as name — run file, collect fns into namespace struct */
-        static char mod_src[65536];
         FILE *mf=fopen(n->sval,"r");
         if(!mf){
             /* try relative to source dir */
@@ -1416,11 +1525,15 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
             mf=fopen(rel,"r");
         }
         if(!mf){ ys_error(g_cur_line,0,"cannot open module file"); return make_nil(); }
-        int msz=(int)fread(mod_src,1,sizeof(mod_src)-1,mf);
-        fclose(mf); mod_src[msz]=0;
+        int msz=0; char *mod_src=ys_slurp(mf,&msz);
+        fclose(mf);
+        if(!mod_src){ ys_error(g_cur_line,0,"out of memory"); return make_nil(); }
+        ys_keep_src(mod_src);
         /* parse and eval in isolated env */
         Lexer ml; lex_init(&ml,mod_src,msz);
+        int mperr0=ys_parse_error_count();
         Node *mprog=parse_program(&ml);
+        if(ys_parse_error_count()>mperr0) return ys_throw_msg("syntax error in imported module");
         Env *menv=env_new(NULL); /* isolated namespace */
         for(int i=0;i<mprog->stmtc;i++) eval_node(mprog->stmts[i],menv);
         /* collect all definitions into a module Val (YS_STRUCT) */
@@ -1450,11 +1563,10 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
         FILE *impf=fopen(resolved,"r");
         if(!impf){char em[300];snprintf(em,sizeof(em),"cannot import: %s",resolved);
                   ys_error(g_cur_line,0,em);ipop();return make_nil();}
-        fseek(impf,0,SEEK_END); long fsz=ftell(impf); fseek(impf,0,SEEK_SET);
-        char *import_src=(char*)malloc((size_t)fsz+1);
-        if(!import_src){fclose(impf);ys_error(g_cur_line,0,"out of memory");return make_nil();}
-        int sz=(int)fread(import_src,1,(size_t)fsz,impf);
-        fclose(impf); import_src[sz]=0;
+        int sz=0; char *import_src=ys_slurp(impf,&sz);
+        fclose(impf);
+        if(!import_src){ys_error(g_cur_line,0,"out of memory");ipop();return make_nil();}
+        ys_keep_src(import_src);
         extern char g_src_dir[512];
         char odir[512],ofile[512];
         snprintf(odir,512,"%s",g_src_dir);snprintf(ofile,512,"%s",g_src_file);
@@ -1463,7 +1575,13 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
          if(last>=0){strncpy(g_src_dir,resolved,last);g_src_dir[last]=0;}
          strncpy(g_src_file,resolved,511); g_src_file[511]=0;}
         Lexer il; lex_init(&il,import_src,sz);
+        int perr0=ys_parse_error_count();
         Node *iprog=parse_program(&il);
+        if(ys_parse_error_count()>perr0){
+            snprintf(g_src_dir,512,"%s",odir);snprintf(g_src_file,512,"%s",ofile);
+            ipop();
+            return ys_throw_msg("syntax error in imported file");
+        }
         eval_program(iprog,env);
         snprintf(g_src_dir,512,"%s",odir);snprintf(g_src_file,512,"%s",ofile);
         iadd(resolved);ipop();
@@ -1575,7 +1693,9 @@ Val call_closure_public(Node *fd, Env *ce, Val *argv, int argc){
     Env *fe=env_new(ce);
     for(int i=0;i<fd->argc && i<argc;i++) env_def(fe,fd->field_names[i],argv[i]);
     g_returning=0;
+    CALL_GUARD_ENTER();
     Val r=eval_block(fd->body,fe);
+    CALL_GUARD_LEAVE();
     if(g_returning){ memcpy(&r,&g_return_val,sizeof(Val)); g_returning=0; }
     return r;
 }

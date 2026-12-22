@@ -10,7 +10,42 @@
 #include <string.h>
 #include <stdio.h>
 
-static char src[1<<20];
+/* Read a whole file (no fixed 1 MiB buffer: large sources used to be truncated silently). */
+static char *ys_read_file(const char *path, int *out_len){
+    FILE *f=fopen(path,"rb");
+    if(!f) return NULL;
+    size_t cap=65536, len=0;
+    char *buf=(char*)malloc(cap);
+    if(!buf){ fclose(f); return NULL; }
+    for(;;){
+        if(len+32768+1>cap){
+            if(cap>((size_t)512<<20)){ break; }
+            cap*=2; char *nb=(char*)realloc(buf,cap);
+            if(!nb){ free(buf); fclose(f); return NULL; }
+            buf=nb;
+        }
+        size_t r=fread(buf+len,1,cap-len-1,f);
+        if(r==0) break;
+        len+=r;
+    }
+    fclose(f);
+    buf[len]=0;
+    if(out_len) *out_len=(int)len;
+    /* The AST may keep pointing into the source for the whole run, so it is never freed;
+       keep it reachable so leak checkers see "owned for the process lifetime", not a leak. */
+    { static char *volatile keep[16]; static int nkeep; if(nkeep<16) keep[nkeep++]=buf; (void)keep; }
+    return buf;
+}
+
+/* After a run: report an error nobody caught (it used to vanish with exit status 0). */
+static int ys_finish(const char *file){
+    if(g_throwing){
+        fflush(stdout);
+        fprintf(stderr,"%s: uncaught error: %s\n",file?file:"[ys]",g_throw_msg);
+        return 1;
+    }
+    return 0;
+}
 char g_src_dir[512]={0};
 extern char g_src_file[512];
 extern char g_imported_modules[64][512];
@@ -44,8 +79,12 @@ static void run_repl(void){
             continue;
         }
         Lexer l; lex_init(&l,line,ln);
+        ys_parse_error_reset();
         Node *prog=parse_program(&l);
+        if(ys_parse_error_count()>0) continue;
+        g_throwing=0;
         Val result=eval_program(prog,env);
+        if(g_throwing){ fprintf(stderr,"error: %s\n",g_throw_msg); g_throwing=0; continue; }
         if(result.type!=0){ ys_print_val(result); fprintf(stdout,"\n"); }
         fflush(stdout);
     }
@@ -55,11 +94,8 @@ static void run_repl(void){
 /*  ys test <file.y> */
 
 static int run_tests(const char *tfile) {
-    FILE *f=fopen(tfile,"r");
-    if(!f){ fprintf(stderr,"ys test: cannot open '%s'\n",tfile); return 1; }
-    static char tsrc[1<<20];
-    int tlen=(int)fread(tsrc,1,sizeof(tsrc)-1,f);
-    fclose(f); tsrc[tlen]=0;
+    int tlen=0; char *tsrc=ys_read_file(tfile,&tlen);
+    if(!tsrc){ fprintf(stderr,"ys test: cannot open '%s'\n",tfile); return 1; }
 
     strncpy(g_src_file,tfile,511); g_src_file[511]=0;
     {   int last=-1,fl=(int)strlen(tfile);
@@ -71,6 +107,7 @@ static int run_tests(const char *tfile) {
 
     Lexer l; lex_init(&l,tsrc,tlen);
     Node *prog=parse_program(&l);
+    if(ys_parse_error_count()>0){ fprintf(stderr,"%s: %d syntax error(s); tests not run\n",tfile,ys_parse_error_count()); return 2; }
     Env *env=env_new(NULL);
 
     /* pass 1: run non-test setup code */
@@ -103,11 +140,8 @@ static int run_tests(const char *tfile) {
 /*  ys fmt <file.y> */
 
 static int run_fmt(const char *ffile) {
-    FILE *f=fopen(ffile,"r");
-    if(!f){ fprintf(stderr,"ys fmt: cannot open '%s'\n",ffile); return 1; }
-    static char fsrc[1<<20];
-    int flen=(int)fread(fsrc,1,sizeof(fsrc)-1,f);
-    fclose(f); fsrc[flen]=0;
+    int flen=0; char *fsrc=ys_read_file(ffile,&flen);
+    if(!fsrc){ fprintf(stderr,"ys fmt: cannot open '%s'\n",ffile); return 1; }
     ys_format(fsrc,flen);
     return 0;
 }
@@ -115,23 +149,19 @@ static int run_fmt(const char *ffile) {
 /*  ys check <file.y> */
 
 static int run_check(const char *cfile) {
-    FILE *f=fopen(cfile,"r");
-    if(!f){ fprintf(stderr,"ys check: cannot open '%s'\n",cfile); return 1; }
-    static char csrc[1<<20];
-    int clen=(int)fread(csrc,1,sizeof(csrc)-1,f);
-    fclose(f); csrc[clen]=0;
+    int clen=0; char *csrc=ys_read_file(cfile,&clen);
+    if(!csrc){ fprintf(stderr,"ys check: cannot open '%s'\n",cfile); return 1; }
+    strncpy(g_src_file,cfile,511); g_src_file[511]=0;
     Lexer l; lex_init(&l,csrc,clen);
     Node *prog=parse_program(&l);
+    if(ys_parse_error_count()>0){ fprintf(stderr,"%s: %d syntax error(s)\n",cfile,ys_parse_error_count()); return 1; }
     int errs=ys_check(prog,cfile);
     return (errs>0)?1:0;
 }
 
 static int run_vm(const char *vfile) {
-    FILE *f=fopen(vfile,"r");
-    if(!f){ fprintf(stderr,"ys vm: cannot open '%s'\n",vfile); return 1; }
-    static char vsrc[1<<20];
-    int vlen=(int)fread(vsrc,1,sizeof(vsrc)-1,f);
-    fclose(f); vsrc[vlen]=0;
+    int vlen=0; char *vsrc=ys_read_file(vfile,&vlen);
+    if(!vsrc){ fprintf(stderr,"ys vm: cannot open '%s'\n",vfile); return 1; }
 
     strncpy(g_src_file,vfile,511); g_src_file[511]=0;
     {   int last=-1,fl=(int)strlen(vfile);
@@ -143,6 +173,7 @@ static int run_vm(const char *vfile) {
 
     Lexer l; lex_init(&l,vsrc,vlen);
     Node *prog=parse_program(&l);
+    if(ys_parse_error_count()>0){ fprintf(stderr,"%s: %d syntax error(s); not running\n",vfile,ys_parse_error_count()); return 2; }
 
     VMResult r=vm_interpret(prog);
     if(r==VM_COMPILE_ERROR){
@@ -151,7 +182,7 @@ static int run_vm(const char *vfile) {
                         "       the standard interpreter.\n\n");
         Env *env=env_new(NULL);
         eval_program(prog,env);
-        return 0;
+        return ys_finish(vfile);
     }
     return (r==VM_RUNTIME_ERROR)?1:0;
 }
@@ -175,7 +206,20 @@ static void usage(void){
 
 /*  main */
 
-int main(int argc,char **argv){
+static int ys_real_main(int argc,char **argv){
+
+    /* global flags (anywhere on the command line): --sandbox, --grant cap[,cap...] */
+    for(int i=1;i<argc;){
+        int k=0;
+        if(strcmp(argv[i],"--sandbox")==0) { g_sandbox=1; k=1; }
+        else if(strcmp(argv[i],"--grant")==0 && i+1<argc){
+            char tmp[512]; snprintf(tmp,sizeof(tmp),"%s",argv[i+1]);
+            for(char *tok=strtok(tmp,","); tok; tok=strtok(NULL,",")) ys_cap_grant(tok);
+            k=2;
+        }
+        if(k){ memmove(&argv[i],&argv[i+k],(size_t)(argc-i-k+1)*sizeof(char*)); argc-=k; }
+        else i++;
+    }
 
     /* no args → REPL */
     if(argc==1){ run_repl(); return 0; }
@@ -237,10 +281,8 @@ int main(int argc,char **argv){
 
     if(!infile){ usage(); return 1; }
 
-    FILE *f=fopen(infile,"r");
-    if(!f){ fprintf(stderr,"ys: cannot open '%s'\n",infile); return 1; }
-    int n=(int)fread(src,1,sizeof(src)-1,f);
-    fclose(f); src[n]=0;
+    int n=0; char *src=ys_read_file(infile,&n);
+    if(!src){ fprintf(stderr,"ys: cannot open '%s'\n",infile); return 1; }
 
     {   int last_sep=-1;
         for(int di=0;infile[di];di++) if(infile[di]=='/'||infile[di]=='\\') last_sep=di;
@@ -255,6 +297,10 @@ int main(int argc,char **argv){
 
     Lexer l; lex_init(&l,src,n);
     Node *prog=parse_program(&l);
+    if(ys_parse_error_count()>0){
+        fprintf(stderr,"%s: %d syntax error(s); not %s\n",infile,ys_parse_error_count(),do_compile?"compiling":"running");
+        return 2;
+    }
 
     if(do_compile){
         char out_buf[512];
@@ -274,6 +320,28 @@ int main(int argc,char **argv){
     } else {
         Env *env=env_new(NULL);
         eval_program(prog,env);
+        return ys_finish(infile);
     }
     return 0;
 }
+
+/* The tree-walking interpreter recurses on the C stack (~16 KB per Yolish call), so the
+   default 8 MB stack overflowed at ~500 nested calls. Run everything on a 512 MB thread
+   stack (reserved lazily by the OS) and enforce YS_MAX_CALL_DEPTH on top of it. */
+#ifndef _WIN32
+#include <pthread.h>
+static int    g_main_argc; static char **g_main_argv; static int g_main_rc;
+static void  *ys_main_thread(void *unused){ (void)unused; g_main_rc=ys_real_main(g_main_argc,g_main_argv); return NULL; }
+int main(int argc,char **argv){
+    pthread_attr_t at; pthread_t th;
+    g_main_argc=argc; g_main_argv=argv;
+    if(pthread_attr_init(&at)==0 && pthread_attr_setstacksize(&at,(size_t)512<<20)==0
+       && pthread_create(&th,&at,ys_main_thread,NULL)==0){
+        pthread_join(th,NULL);
+        return g_main_rc;
+    }
+    return ys_real_main(argc,argv);   /* could not get a big stack: run on the normal one */
+}
+#else
+int main(int argc,char **argv){ return ys_real_main(argc,argv); }
+#endif

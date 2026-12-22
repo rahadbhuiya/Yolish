@@ -206,4 +206,33 @@ Val    *gc_alloc(int n);
 char   *gc_alloc_str(int len);
 void    ys_print_val(Val v);
 extern int  g_assert_count; 
+
+/* ---- v2.49 hardening helpers ---------------------------------------- */
+/* Raise a catchable Yolish error from C code (sets g_throwing). Returns nil. */
+Val  ys_throw_msg(const char *msg);
+/* Single definition of == for every execution tier (interpreter, VM, assert_eq). */
+int  ys_vals_equal(Val a, Val b);
+/* Parser diagnostics: number of syntax errors seen since last reset. */
+int  ys_parse_error_count(void);
+void ys_parse_error_reset(void);
+extern _Thread_local Val g_throw_val;
+/* --sandbox: builtins that touch the outside world need an explicit --grant. */
+extern int g_sandbox;
+void ys_cap_grant(const char *name);
+/* Field-name tables for struct values: one shared, immutable table per distinct layout. */
+char (*ys_intern_names(const char **names,int n))[32];
+/* Hard limits (raise deliberately, never silently). */
+#define YS_MAX_CALL_DEPTH   6000
+#define YS_MAX_STR_BYTES    (256LL*1024*1024)
+#define YS_MAX_ARRAY_ELEMS  10000000LL
+
+/* Integer arithmetic with defined (two's-complement wrap) overflow semantics.
+   Signed overflow is undefined behaviour in C; the language must not inherit it. */
+static inline int64_t ys_add(int64_t a,int64_t b){ return (int64_t)((uint64_t)a+(uint64_t)b); }
+static inline int64_t ys_sub(int64_t a,int64_t b){ return (int64_t)((uint64_t)a-(uint64_t)b); }
+static inline int64_t ys_mul(int64_t a,int64_t b){ return (int64_t)((uint64_t)a*(uint64_t)b); }
+static inline int64_t ys_neg(int64_t a){ return (int64_t)(0-(uint64_t)a); }
+static inline int64_t ys_shl(int64_t a,int64_t n){ return (n<0||n>63)?0:(int64_t)((uint64_t)a<<n); }
+static inline int64_t ys_shr(int64_t a,int64_t n){ if(n<0||n>63) return a<0?-1:0; return a>>n; }
+
 extern char g_src_file[512];

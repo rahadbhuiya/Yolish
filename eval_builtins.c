@@ -43,8 +43,55 @@
 
 #include "eval_internal.h"
 
+/* ---- --sandbox: capability enforcement for builtins that touch the outside world.
+   Without --sandbox nothing changes (backwards compatible). With it, every such
+   builtin needs a capability given on the command line (--grant fs.read,net.connect);
+   y.grant() is disabled so untrusted code cannot grant itself anything. */
+int g_sandbox=0;
+void ys_cap_grant(const char *name){
+    if(!name||!name[0]||cap_is_granted(name)||g_granted_count>=MAX_GRANTED_CAPS) return;
+    int gi=g_granted_count++; int i=0;
+    while(name[i]&&i<63){ g_granted_caps[gi][i]=name[i]; i++; }
+    g_granted_caps[gi][i]=0;
+}
+static const char *ys_sandbox_need(const char *n){
+    if(!strncmp(n,"process.",8)) return "process.spawn";
+    if(!strncmp(n,"y.fs.",5)){
+        const char *f=n+5;
+        if(!strcmp(f,"read")||!strcmp(f,"exists")||!strcmp(f,"list")||!strcmp(f,"size")||!strcmp(f,"is_dir")) return "fs.read";
+        return "fs.write";                      /* default-deny for everything else in y.fs.* */
+    }
+    if(!strcmp(n,"y.bytes.read_file"))  return "fs.read";
+    if(!strcmp(n,"y.bytes.write_file")) return "fs.write";
+    if(!strncmp(n,"y.net.",6)){
+        const char *f=n+6;
+        if(!strcmp(f,"listen")||!strcmp(f,"accept")||!strcmp(f,"udp_bind")) return "net.listen";
+        if(!strcmp(f,"close")||!strcmp(f,"last_error")||!strcmp(f,"set_timeout")||!strcmp(f,"udp_close")||!strcmp(f,"tls_close")) return NULL;
+        return "net.connect";
+    }
+    if(!strncmp(n,"y.http.",7)){
+        const char *f=n+7;
+        if(!strcmp(f,"serve")) return "net.listen";
+        if(!strcmp(f,"get")||!strcmp(f,"post")) return "net.connect";
+        return NULL;
+    }
+    if(!strncmp(n,"y.db.",5)) return "db";
+    if(!strncmp(n,"y.env.",6)) return (!strcmp(n+6,"get")||!strcmp(n+6,"get_or"))?"env.read":"env.write";
+    return NULL;
+}
+
 Val call_builtin(const char *name,Node **args,int argc,Env *env){
     if(g_throwing) return make_nil();
+    if(g_sandbox){
+        if(!strcmp(name,"y.grant"))
+            return ys_throw_msg("y.grant is disabled in --sandbox mode (use --grant on the command line)");
+        const char *need=ys_sandbox_need(name);
+        if(need && !cap_is_granted(need)){
+            char em[200];
+            snprintf(em,sizeof(em),"capability denied: '%.60s' requires '%s' (start with --grant %s)",name,need,need);
+            return ys_throw_msg(em);
+        }
+    }
 
    
     if(strcmp_u(name,"y.replace")==0)
@@ -555,11 +602,13 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
             step =val_int(eval_node(args[s0+2],env));
         }
         if(step==0) step=1;
-        /* count elements */
+        /* count elements (overflow-safe) */
         int64_t cnt2=0;
-        if(step>0) cnt2=(end2>start)?(end2-start+step-1)/step:0;
-        else       cnt2=(start>end2)?(start-end2-step-1)/(-step):0;
-        /* no cap on range size */
+        if(step>0){ if(end2>start){ uint64_t span=(uint64_t)end2-(uint64_t)start; uint64_t st=(uint64_t)step;
+                        uint64_t c=span/st+((span%st)?1:0); cnt2=c>(uint64_t)INT64_MAX?INT64_MAX:(int64_t)c; } }
+        else      { if(start>end2){ uint64_t span=(uint64_t)start-(uint64_t)end2; uint64_t st=0-(uint64_t)step;
+                        uint64_t c=span/st+((span%st)?1:0); cnt2=c>(uint64_t)INT64_MAX?INT64_MAX:(int64_t)c; } }
+        if(cnt2>YS_MAX_ARRAY_ELEMS) return ys_throw_msg("range too large");
         Val result=make_nil(); result.type=YS_ARR;
         result.arr_data=alloc_arr((int)cnt2+1);
         result.arr_len=(int)cnt2;
@@ -830,12 +879,13 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
     if(strcmp_u(name,"y.string.repeat")==0){
         int s0=(argc>1)?1:0;
         Val sv=eval_node(args[s0],env);
-        int n2=(int)val_int(eval_node(args[s0+1],env));
+        int64_t n64=val_int(eval_node(args[s0+1],env));
         int slen=sv.slen;
-        if(n2<0) n2=0;
+        if(n64<0) n64=0;
         if(slen<0) slen=0;
+        if(slen>0 && n64>YS_MAX_STR_BYTES/slen) return ys_throw_msg("string too large");
+        int n2=(int)n64;
         int64_t total=(int64_t)slen*(int64_t)n2;
-        if(total<0) total=0;
         char *buf=gc_alloc_str((int)total+1);
         int bi=0;
         for(int i=0;i<n2;i++)
@@ -1738,14 +1788,7 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
         Val a=eval_node(args[sv],env);
         Val b=eval_node(args[sv+1],env);
         if(g_throwing) return make_nil();
-        int eq=(a.type==b.type);
-        if(eq){
-            if(a.type==YS_INT)   eq=(a.ival==b.ival);
-            else if(a.type==YS_FLOAT) eq=(a.fval==b.fval);
-            else if(a.type==YS_BOOL)  eq=(a.bval==b.bval);
-            else if(a.type==YS_STR)   eq=(strcmp_u(a.sval,b.sval)==0);
-            else eq=1;
-        }
+        int eq=ys_vals_equal(a,b);
         if(!eq){
             char em[512];
             /* format expected vs got */

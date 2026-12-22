@@ -1,5 +1,5 @@
-#  Yolish v2.48 — Makefile
-#  Targets: all  debug  windows  icons  release  clean
+#  Yolish v2.49 — Makefile
+#  Targets: all  test  test-asan  debug  windows  icons  release  clean
 
 CC       ?= gcc
 MINGW_CC  = x86_64-w64-mingw32-gcc
@@ -28,7 +28,7 @@ ifeq ($(OS),Windows_NT)
 else
     UNAME := $(shell uname -s)
     EXE    = ys
-    LIBS   = -lm
+    LIBS   = -lm -pthread
 endif
 
 #  all: build for host OS 
@@ -37,6 +37,13 @@ all: $(EXE)
 $(EXE): $(SRCS) yolish.h
 	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LIBS)
 	@echo "Built: ./$(EXE)"
+
+#  test: run the regression suite (tests/run.sh); test-asan runs it on the sanitizer build
+test: $(EXE)
+	@YS=./$(EXE) sh tests/run.sh
+
+test-asan: debug
+	@YS=./ys_debug sh tests/run.sh
 
 #  tls: build with real TLS support (y.net.tls_*), via OpenSSL.
 #   Linux/macOS only for now — requires libssl-dev (Debian/Ubuntu:
@@ -96,4 +103,4 @@ clean:
 	rm -f ys ys.exe ys_debug ys_icon.o *.o \
 	      $(ICONS_DIR)/logo_*.png $(ICONS_DIR)/ys.ico
 
-.PHONY: all tls debug icons windows release clean
+.PHONY: all test test-asan tls debug icons windows release clean

@@ -6,6 +6,29 @@ static Node *parse_stmt(Lexer *l);
 static Node *parse_block(Lexer *l);
 static Node *parse_binop(Lexer *l, int min_prec);
 
+/* ---- syntax-error accounting + nesting guard (v2.49) ----------------- */
+static int g_parse_errors=0;
+int  ys_parse_error_count(void){ return g_parse_errors; }
+void ys_parse_error_reset(void){ g_parse_errors=0; }
+static int g_parse_depth=0;
+#define YS_MAX_PARSE_DEPTH 2000
+static void parse_depth_enter(void){
+    if(++g_parse_depth>YS_MAX_PARSE_DEPTH){
+        extern char g_src_file[512];
+        fflush(stdout);
+        fprintf(stderr,"%s: syntax error: expression/statement nesting too deep (limit %d)\n",
+                g_src_file[0]?g_src_file:"[YS]", YS_MAX_PARSE_DEPTH);
+        exit(2);
+    }
+}
+static void parse_depth_leave(void){ g_parse_depth--; }
+static Node *parse_primary_impl(Lexer *l);
+static Node *parse_expr_impl(Lexer *l);
+static Node *parse_stmt_impl(Lexer *l);
+static Node *parse_primary(Lexer *l){ parse_depth_enter(); Node *r=parse_primary_impl(l); parse_depth_leave(); return r; }
+static Node *parse_expr   (Lexer *l){ parse_depth_enter(); Node *r=parse_expr_impl(l);    parse_depth_leave(); return r; }
+static Node *parse_stmt   (Lexer *l){ parse_depth_enter(); Node *r=parse_stmt_impl(l);    parse_depth_leave(); return r; }
+
 /* simple allocator using stack-like bump */
 
 #define NODE_CHUNK_SIZE 2048
@@ -142,7 +165,7 @@ static Token expect(Lexer *l, TokenKind k){
             buf[n++]=')';
         }
         buf[n++]='\n'; buf[n]=0;
-        ys_print(buf);
+        fflush(stdout); fputs(buf,stderr); g_parse_errors++;
     }
     return eat(l);
 }
@@ -150,7 +173,7 @@ static int match_tk(Lexer *l, TokenKind k){
     if(check(l,k)){eat(l);return 1;} return 0;
 }
 
-static Node *parse_primary(Lexer *l){
+static Node *parse_primary_impl(Lexer *l){
     Token t=cur(l);
     if(t.kind==TK_INT){   eat(l); Node*n=alloc_node(ND_INT);n->ival=t.ival;return n;}
     if(t.kind==TK_FLOAT){ eat(l); Node*n=alloc_node(ND_FLOAT);n->fval=t.fval;return n;}
@@ -221,7 +244,7 @@ static Node *parse_primary(Lexer *l){
             if(check(l,TK_DOT)){
                 eat(l);
                 Token m;
-                if(check(l,TK_IDENT) || (l->cur.kind>=TK_FN && l->cur.kind<=TK_TEST) || l->cur.kind==TK_OR || l->cur.kind==TK_AND || l->cur.kind==TK_NOT || l->cur.kind==TK_AS){
+                if(check(l,TK_IDENT) || (l->cur.kind>=TK_FN && l->cur.kind<=TK_SPAWN) || l->cur.kind==TK_OR || l->cur.kind==TK_AND || l->cur.kind==TK_NOT || l->cur.kind==TK_AS){
                     m=eat(l);
                 } else {
                     m=expect(l,TK_IDENT);
@@ -273,12 +296,20 @@ static Node *parse_primary(Lexer *l){
         Node *arr=alloc_node(ND_ARRAY);
        
         int _ae_base = arr_elem_idx;
-        Node **elems = &arr_elem_pool[_ae_base]; int ec=0;
-        if(_ae_base + 1024 < ARR_ELEM_POOL) arr_elem_idx += 1024; /* reserve space */
-        while(!check(l,TK_RBRACKET)&&!check(l,TK_EOF)&&ec<1024){
+        Node **elems = &arr_elem_pool[_ae_base]; int ec=0; int too_big=0;
+        if(_ae_base + 1024 >= ARR_ELEM_POOL){     /* pool exhausted: writing on would overflow it */
+            fflush(stdout);
+            fprintf(stderr,"ys: too many array-literal elements in one program (limit %d)\n",ARR_ELEM_POOL);
+            exit(2);
+        }
+        arr_elem_idx += 1024; /* reserve space */
+        while(!check(l,TK_RBRACKET)&&!check(l,TK_EOF)){
             while(check(l,TK_NL)) eat(l);
             if(check(l,TK_RBRACKET)) break;
-            elems[ec++]=parse_expr(l);
+            { Node *el=parse_expr(l);
+              if(ec<1024) elems[ec++]=el;
+              else if(!too_big){ too_big=1; g_parse_errors++; fflush(stdout);
+                  fputs("error: array literal has more than 1024 elements (build large arrays with y.push or y.range)\n",stderr); } }
             while(check(l,TK_NL)) eat(l);
             if(!match_tk(l,TK_COMMA)) break;
         }
@@ -413,7 +444,7 @@ static Node *parse_binop(Lexer *l, int min_prec){
     return left;
 }
 
-static Node *parse_expr(Lexer *l){
+static Node *parse_expr_impl(Lexer *l){
     Node *left=parse_binop(l,0);
     /* assignment */
     if(check(l,TK_EQ)){
@@ -444,7 +475,7 @@ static Node *parse_block(Lexer *l){
     return block;
 }
 
-static Node *parse_stmt(Lexer *l){
+static Node *parse_stmt_impl(Lexer *l){
     Token t=cur(l);
     /* let / var */
     if(t.kind==TK_LET||t.kind==TK_VAR){
@@ -614,7 +645,7 @@ static Node *parse_stmt(Lexer *l){
         while(check(l,TK_NL)) eat(l);
         /* next statement must be fn */
         if(!check(l,TK_FN)){
-            ys_print("[YS] annotation must precede fn\n");
+            { fflush(stdout); fputs("[YS] annotation must precede fn\n",stderr); g_parse_errors++; }
             return alloc_node(ND_INT);
         }
         eat(l); /* eat TK_FN */
