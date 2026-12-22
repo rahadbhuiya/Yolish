@@ -79,7 +79,7 @@ FUZZ_SRCS = $(filter-out src/cli/main.c,$(SRCS))
 fuzz: $(FUZZ_SRCS) fuzz/fuzz_ys.c $(HEADERS)
 	clang -std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
 		-Iinclude $(FUZZ_SRCS) fuzz/fuzz_ys.c $(LIBS) -o ys_fuzz
-	ASAN_OPTIONS=detect_leaks=0 ./ys_fuzz -max_total_time=15 -max_len=4096
+	ASAN_OPTIONS=detect_leaks=0 ./ys_fuzz -max_total_time=15 -timeout=5 -max_len=4096
 
 #  icons: generate PNG sizes + ICO from SVG 
 icons: $(ICONS_DIR)/logo.svg

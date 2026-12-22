@@ -5,9 +5,10 @@
 typedef struct {
     char names[256][64];
     int  count;
+    int  in_fn;
 } CScope;
 
-static void cscope_reset(CScope *s) { s->count = 0; }
+static void cscope_reset(CScope *s, int in_fn) { s->count = 0; s->in_fn = in_fn; }
 
 static int cscope_has(const CScope *s, const char *name) {
     for (int i = 0; i < s->count; i++) {
@@ -140,6 +141,18 @@ static void emit_call(FILE *out, Node *n) {
     }
 
     struct { const char *ys; const char *cfn; int arity; } builtins[] = {
+        {"y.buf.new",           "ys_buf_new",           1},
+        {"y.buf.len",           "ys_len",               1},
+        {"y.buf.get",           "ys_buf_get",           2},
+        {"y.buf.set",           "ys_buf_set",           3},
+        {"y.buf.from_str",      "ys_buf_from_str",      1},
+        {"y.buf.to_str",        "ys_buf_to_str",        1},
+        {"y.map.new",           "ys_map_new",           0},
+        {"y.map.set",           "ys_map_set",           3},
+        {"y.map.get",           "ys_map_get",           2},
+        {"y.map.has",           "ys_map_has",           2},
+        {"y.map.delete",        "ys_map_delete",        2},
+        {"y.map.len",           "ys_len",               1},
         {"y.tensor.new",        "ys_tensor_new",        1},
         {"y.tensor.from_array", "ys_tensor_from_array", 1},
         {"y.tensor.len",        "ys_len",               1},
@@ -248,6 +261,25 @@ static void emit_expr(FILE *out, Node *n) {
             emit_expr(out, n->right);
             fputc(')', out);
             break;
+        case ND_STRUCT_LIT:
+            fputs("ys_struct_of(", out);
+            emit_c_str_lit(out, n->name);
+            fprintf(out, ", %d", n->argc);
+            for (int i = 0; i < n->argc; i++) {
+                fputs(", ", out);
+                emit_c_str_lit(out, n->field_names[i]);
+                fputs(", ", out);
+                emit_expr(out, n->args[i]);
+            }
+            fputc(')', out);
+            break;
+        case ND_DOT:
+            fputs("ys_struct_get(", out);
+            emit_expr(out, n->left);
+            fputs(", ", out);
+            emit_c_str_lit(out, n->name);
+            fputc(')', out);
+            break;
         default:
             fputs("ys_nil()", out);
             break;
@@ -269,6 +301,7 @@ static void emit_stmt(FILE *out, Node *n, CScope *sc, int ind) {
     if (!n) return;
     switch (n->kind) {
         case ND_FN:
+        case ND_STRUCT:
             break;
         case ND_LET:
         case ND_VAR:
@@ -293,6 +326,14 @@ static void emit_stmt(FILE *out, Node *n, CScope *sc, int ind) {
                 fputs(" = ", out);
                 emit_expr(out, n->right);
                 fputs(";\n", out);
+            } else if (n->left && n->left->kind == ND_DOT) {
+                fputs("ys_struct_set(", out);
+                emit_expr(out, n->left->left);
+                fputs(", ", out);
+                emit_c_str_lit(out, n->left->name);
+                fputs(", ", out);
+                emit_expr(out, n->right);
+                fputs(");\n", out);
             } else {
                 fputs("(void)", out);
                 emit_expr(out, n->right);
@@ -374,11 +415,58 @@ static void emit_stmt(FILE *out, Node *n, CScope *sc, int ind) {
             break;
         case ND_RETURN:
             emit_indent(out, ind);
-            fputs("return ", out);
-            if (n->right || n->left) emit_expr(out, n->right ? n->right : n->left);
-            else fputs("ys_nil()", out);
-            fputs(";\n", out);
+            if (sc->in_fn) {
+                fputs("{ YsVal _rv = ", out);
+                if (n->right || n->left) emit_expr(out, n->right ? n->right : n->left);
+                else fputs("ys_nil()", out);
+                fputs("; g_try_top = _saved_try; return _rv; }\n", out);
+            } else {
+                fputs("return ", out);
+                if (n->right || n->left) emit_expr(out, n->right ? n->right : n->left);
+                else fputs("ys_nil()", out);
+                fputs(";\n", out);
+            }
             break;
+        case ND_THROW:
+            emit_indent(out, ind);
+            fputs("ys_throw(", out);
+            if (n->right || n->left) emit_expr(out, n->right ? n->right : n->left);
+            else fputs("ys_str(\"error\")", out);
+            fputs(");\n", out);
+            break;
+        case ND_TRY: {
+            emit_indent(out, ind);
+            fputs("if (g_try_top < 64) {\n", out);
+            emit_indent(out, ind + 1);
+            fputs("jmp_buf _jb; int _st = g_try_top; g_try_stack[g_try_top++] = &_jb;\n", out);
+            emit_indent(out, ind + 1);
+            fputs("if (setjmp(_jb) == 0) {\n", out);
+            emit_block(out, n->then, sc, ind + 2);
+            emit_indent(out, ind + 2);
+            fputs("g_try_top = _st;\n", out);
+            emit_indent(out, ind + 1);
+            fputs("} else {\n", out);
+            emit_indent(out, ind + 2);
+            fputs("g_try_top = _st;\n", out);
+            if (n->els) {
+                CScope csc = *sc;
+                if (n->name[0]) {
+                    emit_indent(out, ind + 2);
+                    if (!cscope_has(&csc, n->name)) {
+                        cscope_add(&csc, n->name);
+                        fputs("YsVal ", out);
+                    }
+                    emit_ident(out, n->name);
+                    fputs(" = g_throw_val;\n", out);
+                }
+                emit_block(out, n->els, &csc, ind + 2);
+            }
+            emit_indent(out, ind + 1);
+            fputs("}\n", out);
+            emit_indent(out, ind);
+            fputs("}\n", out);
+            break;
+        }
         case ND_BREAK:
             emit_indent(out, ind);
             fputs("break;\n", out);
@@ -403,6 +491,7 @@ static const char *C_PREAMBLE =
     "#define MEGH_IMPLEMENTATION\n"
     "#include \"megh.h\"\n"
     "#include <math.h>\n"
+    "#include <setjmp.h>\n"
     "#include <stdarg.h>\n"
     "#include <stdint.h>\n"
     "#include <stdio.h>\n"
@@ -410,9 +499,11 @@ static const char *C_PREAMBLE =
     "#include <string.h>\n\n"
     "static MeghArena *g_arena = NULL;\n\n"
     "typedef enum {\n"
-    "    YK_NIL = 0, YK_INT, YK_FLOAT, YK_BOOL, YK_STR, YK_ARR, YK_TENSOR\n"
+    "    YK_NIL = 0, YK_INT, YK_FLOAT, YK_BOOL, YK_STR, YK_ARR, YK_TENSOR, YK_BUF, YK_MAP, YK_STRUCT\n"
     "} YsKind;\n\n"
     "typedef struct YsVal YsVal;\n"
+    "typedef struct { const char *name; YsVal *vals; const char **keys; int count; } YsStruct;\n"
+    "typedef struct { YsVal *keys; YsVal *vals; int len; int cap; } YsMap;\n"
     "struct YsVal {\n"
     "    YsKind kind;\n"
     "    union {\n"
@@ -421,13 +512,25 @@ static const char *C_PREAMBLE =
     "        const char *s;\n"
     "        struct { YsVal *data; int len; int cap; } arr;\n"
     "        struct { float *data; int len; } ten;\n"
+    "        struct { uint8_t *data; int len; } buf;\n"
+    "        YsMap *map;\n"
+    "        YsStruct *st;\n"
     "    };\n"
     "};\n\n"
+    "static jmp_buf *g_try_stack[64];\n"
+    "static int g_try_top = 0;\n"
+    "static YsVal g_throw_val = {0};\n\n"
     "static inline YsVal ys_nil(void) { YsVal v = {0}; return v; }\n"
     "static inline YsVal ys_int(int64_t x) { YsVal v = {0}; v.kind = YK_INT; v.i = x; return v; }\n"
     "static inline YsVal ys_float(double x) { YsVal v = {0}; v.kind = YK_FLOAT; v.f = x; return v; }\n"
     "static inline YsVal ys_bool(int x) { YsVal v = {0}; v.kind = YK_BOOL; v.i = x ? 1 : 0; return v; }\n"
     "static inline YsVal ys_str(const char *s) { YsVal v = {0}; v.kind = YK_STR; v.s = s ? s : \"\"; return v; }\n\n"
+    "static void ys_throw(YsVal v) {\n"
+    "    g_throw_val = v;\n"
+    "    if (g_try_top > 0) longjmp(*g_try_stack[g_try_top - 1], 1);\n"
+    "    fprintf(stderr, \"uncaught error: %s\\n\", v.kind == YK_STR ? v.s : \"error\");\n"
+    "    exit(1);\n"
+    "}\n\n"
     "static inline int64_t ys_as_int(YsVal v) {\n"
     "    if (v.kind == YK_INT || v.kind == YK_BOOL) return v.i;\n"
     "    if (v.kind == YK_FLOAT) return (int64_t)v.f;\n"
@@ -445,6 +548,9 @@ static const char *C_PREAMBLE =
     "    if (v.kind == YK_STR) return v.s && v.s[0] != 0;\n"
     "    if (v.kind == YK_ARR) return v.arr.len > 0;\n"
     "    if (v.kind == YK_TENSOR) return v.ten.len > 0;\n"
+    "    if (v.kind == YK_BUF) return v.buf.len > 0;\n"
+    "    if (v.kind == YK_MAP) return v.map && v.map->len > 0;\n"
+    "    if (v.kind == YK_STRUCT) return v.st != NULL;\n"
     "    return 0;\n"
     "}\n\n"
     "static YsVal ys_op_add(YsVal a, YsVal b) {\n"
@@ -468,17 +574,17 @@ static const char *C_PREAMBLE =
     "static YsVal ys_op_div(YsVal a, YsVal b) {\n"
     "    if (a.kind == YK_FLOAT || b.kind == YK_FLOAT) {\n"
     "        double d = ys_as_float(b);\n"
-    "        if (d == 0.0) { fprintf(stderr, \"division by zero\\n\"); exit(1); }\n"
+    "        if (d == 0.0) ys_throw(ys_str(\"division by zero\"));\n"
     "        return ys_float(ys_as_float(a) / d);\n"
     "    }\n"
     "    int64_t x = ys_as_int(a), y = ys_as_int(b);\n"
-    "    if (y == 0) { fprintf(stderr, \"division by zero\\n\"); exit(1); }\n"
+    "    if (y == 0) ys_throw(ys_str(\"division by zero\"));\n"
     "    if (x == INT64_MIN && y == -1) return ys_int(INT64_MIN);\n"
     "    return ys_int(x / y);\n"
     "}\n"
     "static YsVal ys_op_mod(YsVal a, YsVal b) {\n"
     "    int64_t x = ys_as_int(a), y = ys_as_int(b);\n"
-    "    if (y == 0) { fprintf(stderr, \"modulo by zero\\n\"); exit(1); }\n"
+    "    if (y == 0) ys_throw(ys_str(\"modulo by zero\"));\n"
     "    if (x == INT64_MIN && y == -1) return ys_int(0);\n"
     "    return ys_int(x % y);\n"
     "}\n"
@@ -545,8 +651,110 @@ static const char *C_PREAMBLE =
     "static YsVal ys_len(YsVal a) {\n"
     "    if (a.kind == YK_ARR) return ys_int(a.arr.len);\n"
     "    if (a.kind == YK_TENSOR) return ys_int(a.ten.len);\n"
+    "    if (a.kind == YK_BUF) return ys_int(a.buf.len);\n"
+    "    if (a.kind == YK_MAP) return ys_int(a.map ? a.map->len : 0);\n"
     "    if (a.kind == YK_STR) return ys_int((int64_t)strlen(a.s));\n"
     "    return ys_int(0);\n"
+    "}\n"
+    "static YsVal ys_buf_new(YsVal lv) {\n"
+    "    int n = (int)ys_as_int(lv); YsVal v = {0}; v.kind = YK_BUF; v.buf.len = n;\n"
+    "    if (n > 0) v.buf.data = (uint8_t *)megh_arena_alloc(g_arena, (size_t)n);\n"
+    "    return v;\n"
+    "}\n"
+    "static YsVal ys_buf_get(YsVal b, YsVal idx) {\n"
+    "    int64_t i = ys_as_int(idx);\n"
+    "    if (b.kind != YK_BUF || i < 0 || i >= b.buf.len) ys_throw(ys_str(\"y.buf.get: index out of range\"));\n"
+    "    return ys_int(b.buf.data[i]);\n"
+    "}\n"
+    "static YsVal ys_buf_set(YsVal b, YsVal idx, YsVal val) {\n"
+    "    int64_t i = ys_as_int(idx);\n"
+    "    if (b.kind != YK_BUF || i < 0 || i >= b.buf.len) ys_throw(ys_str(\"y.buf.set: index out of range\"));\n"
+    "    b.buf.data[i] = (uint8_t)(ys_as_int(val) & 0xFF);\n"
+    "    return ys_nil();\n"
+    "}\n"
+    "static YsVal ys_buf_from_str(YsVal s) {\n"
+    "    const char *p = (s.kind == YK_STR) ? s.s : \"\";\n"
+    "    int n = (int)strlen(p); YsVal v = ys_buf_new(ys_int(n));\n"
+    "    if (n > 0) memcpy(v.buf.data, p, (size_t)n);\n"
+    "    return v;\n"
+    "}\n"
+    "static YsVal ys_buf_to_str(YsVal b) {\n"
+    "    if (b.kind != YK_BUF || b.buf.len <= 0) return ys_str(\"\");\n"
+    "    char *p = (char *)megh_arena_alloc(g_arena, (size_t)b.buf.len + 1);\n"
+    "    memcpy(p, b.buf.data, (size_t)b.buf.len); p[b.buf.len] = 0;\n"
+    "    return ys_str(p);\n"
+    "}\n"
+    "static YsVal ys_map_new(void) {\n"
+    "    YsVal v = {0}; v.kind = YK_MAP;\n"
+    "    v.map = (YsMap *)megh_arena_alloc(g_arena, sizeof(YsMap));\n"
+    "    v.map->cap = 16;\n"
+    "    v.map->keys = (YsVal *)megh_arena_alloc(g_arena, 16 * sizeof(YsVal));\n"
+    "    v.map->vals = (YsVal *)megh_arena_alloc(g_arena, 16 * sizeof(YsVal));\n"
+    "    return v;\n"
+    "}\n"
+    "static YsVal ys_map_set(YsVal m, YsVal k, YsVal val) {\n"
+    "    if (m.kind != YK_MAP || !m.map) return ys_nil();\n"
+    "    for (int i = 0; i < m.map->len; i++) {\n"
+    "        if (ys_eq_raw(m.map->keys[i], k)) { m.map->vals[i] = val; return ys_nil(); }\n"
+    "    }\n"
+    "    if (m.map->len == m.map->cap) {\n"
+    "        int nc = m.map->cap * 2;\n"
+    "        YsVal *nk = (YsVal *)megh_arena_alloc(g_arena, (size_t)nc * sizeof(YsVal));\n"
+    "        YsVal *nv = (YsVal *)megh_arena_alloc(g_arena, (size_t)nc * sizeof(YsVal));\n"
+    "        memcpy(nk, m.map->keys, (size_t)m.map->len * sizeof(YsVal));\n"
+    "        memcpy(nv, m.map->vals, (size_t)m.map->len * sizeof(YsVal));\n"
+    "        m.map->keys = nk; m.map->vals = nv; m.map->cap = nc;\n"
+    "    }\n"
+    "    m.map->keys[m.map->len] = k; m.map->vals[m.map->len] = val; m.map->len++;\n"
+    "    return ys_nil();\n"
+    "}\n"
+    "static YsVal ys_map_get(YsVal m, YsVal k) {\n"
+    "    if (m.kind != YK_MAP || !m.map) return ys_nil();\n"
+    "    for (int i = 0; i < m.map->len; i++) if (ys_eq_raw(m.map->keys[i], k)) return m.map->vals[i];\n"
+    "    return ys_nil();\n"
+    "}\n"
+    "static YsVal ys_map_has(YsVal m, YsVal k) {\n"
+    "    if (m.kind != YK_MAP || !m.map) return ys_bool(0);\n"
+    "    for (int i = 0; i < m.map->len; i++) if (ys_eq_raw(m.map->keys[i], k)) return ys_bool(1);\n"
+    "    return ys_bool(0);\n"
+    "}\n"
+    "static YsVal ys_map_delete(YsVal m, YsVal k) {\n"
+    "    if (m.kind != YK_MAP || !m.map) return ys_bool(0);\n"
+    "    for (int i = 0; i < m.map->len; i++) {\n"
+    "        if (ys_eq_raw(m.map->keys[i], k)) {\n"
+    "            m.map->keys[i] = m.map->keys[m.map->len - 1];\n"
+    "            m.map->vals[i] = m.map->vals[m.map->len - 1];\n"
+    "            m.map->len--; return ys_bool(1);\n"
+    "        }\n"
+    "    }\n"
+    "    return ys_bool(0);\n"
+    "}\n"
+    "static YsVal ys_struct_of(const char *name, int count, ...) {\n"
+    "    YsVal v = {0}; v.kind = YK_STRUCT;\n"
+    "    v.st = (YsStruct *)megh_arena_alloc(g_arena, sizeof(YsStruct));\n"
+    "    v.st->name = name; v.st->count = count;\n"
+    "    if (count > 0) {\n"
+    "        v.st->keys = (const char **)megh_arena_alloc(g_arena, (size_t)count * sizeof(const char *));\n"
+    "        v.st->vals = (YsVal *)megh_arena_alloc(g_arena, (size_t)count * sizeof(YsVal));\n"
+    "        va_list ap; va_start(ap, count);\n"
+    "        for (int i = 0; i < count; i++) {\n"
+    "            v.st->keys[i] = va_arg(ap, const char *);\n"
+    "            v.st->vals[i] = va_arg(ap, YsVal);\n"
+    "        }\n"
+    "        va_end(ap);\n"
+    "    }\n"
+    "    return v;\n"
+    "}\n"
+    "static YsVal ys_struct_get(YsVal s, const char *key) {\n"
+    "    if (s.kind != YK_STRUCT || !s.st) return ys_nil();\n"
+    "    for (int i = 0; i < s.st->count; i++) if (strcmp(s.st->keys[i], key) == 0) return s.st->vals[i];\n"
+    "    return ys_nil();\n"
+    "}\n"
+    "static void ys_struct_set(YsVal s, const char *key, YsVal val) {\n"
+    "    if (s.kind != YK_STRUCT || !s.st) return;\n"
+    "    for (int i = 0; i < s.st->count; i++) {\n"
+    "        if (strcmp(s.st->keys[i], key) == 0) { s.st->vals[i] = val; return; }\n"
+    "    }\n"
     "}\n"
     "static YsVal ys_print(YsVal v) {\n"
     "    if (v.kind == YK_INT) printf(\"%lld\", (long long)v.i);\n"
@@ -656,7 +864,7 @@ int ys_emit_c(Node *prog, const char *outfile) {
         Node *st = prog->stmts[i];
         if (st && st->kind == ND_FN) {
             CScope sc;
-            cscope_reset(&sc);
+            cscope_reset(&sc, 1);
             fprintf(out, "static YsVal ys_fn_%s(", st->name);
             if (st->argc == 0) fputs("void", out);
             for (int a = 0; a < st->argc; a++) {
@@ -665,9 +873,9 @@ int ys_emit_c(Node *prog, const char *outfile) {
                 emit_ident(out, st->field_names[a]);
                 cscope_add(&sc, st->field_names[a]);
             }
-            fputs(") {\n", out);
+            fputs(") {\n    int _saved_try = g_try_top;\n", out);
             emit_block(out, st->body, &sc, 1);
-            fputs("    return ys_nil();\n}\n\n", out);
+            fputs("    g_try_top = _saved_try;\n    return ys_nil();\n}\n\n", out);
         }
     }
 
@@ -675,7 +883,7 @@ int ys_emit_c(Node *prog, const char *outfile) {
     fputs("int main(void) {\n", out);
     fputs("    g_arena = megh_arena_create(1024 * 1024);\n", out);
     CScope top;
-    cscope_reset(&top);
+    cscope_reset(&top, 0);
     for (int i = 0; i < prog->stmtc; i++) {
         emit_stmt(out, prog->stmts[i], &top, 1);
     }

@@ -69,6 +69,7 @@ check check_clean_file   check 0 "$TMP/ok.out" $YS check "$TMP/ok.y"
 
 # --- C11 + megh.h backend (`ys -c --backend c`)
 cat >"$TMP/c_prog.y" <<'EOF'
+struct Point { x, y }
 fn fib(n) {
     if n <= 1 { return n }
     return fib(n - 1) + fib(n - 2)
@@ -81,8 +82,33 @@ let m1 = y.tensor.from_array([1.0, 2.0, 3.0, 4.0])
 let m2 = y.tensor.from_array([5.0, 6.0, 7.0, 8.0])
 let prod = y.tensor.matmul(m1, m2, 2, 2, 2)
 y.println(y.tensor.get(prod, 3))
+
+let p = Point { x: 10, y: 20 }
+p.x = p.x + 5
+y.println(p.x + p.y)
+
+let b = y.buf.from_str("megh")
+y.buf.set(b, 0, 77)
+y.println(y.buf.to_str(b))
+
+let mp = y.map.new()
+y.map.set(mp, "k", 42)
+y.println(y.map.get(mp, "k"))
+y.println(y.map.has(mp, "k"))
+
+try {
+    let z = 10 / 0
+    y.println(z)
+} catch (err) {
+    y.println(err)
+}
+try {
+    throw "boom"
+} catch (e2) {
+    y.println(e2)
+}
 EOF
-printf '55\n7.0\n50.0\n' >"$TMP/c_prog.out"
+printf '55\n7.0\n50.0\n35\nMegh\n42\ntrue\ndivision by zero\nboom\n' >"$TMP/c_prog.out"
 if $YS -c --backend c "$TMP/c_prog.y" -o "$TMP/c_prog_bin" >"$TMP/cerr" 2>&1; then
     check c11_megh_backend c11 0 "$TMP/c_prog.out" "$TMP/c_prog_bin"
 else

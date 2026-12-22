@@ -469,8 +469,11 @@ static Node *parse_block(Lexer *l){
     Node *tmp[128]; int cnt=0;
     while(!check(l,TK_RBRACE)&&!check(l,TK_EOF)){
         while(check(l,TK_NL)||check(l,TK_SEMICOLON)) eat(l);
-        if(check(l,TK_RBRACE)) break;
+        if(check(l,TK_RBRACE)||check(l,TK_EOF)) break;
+        int prev_pos=l->pos;
         if(cnt<128) tmp[cnt++]=parse_stmt(l);
+        else eat(l);
+        if(l->pos==prev_pos){ g_parse_errors++; eat(l); }
         while(check(l,TK_NL)||check(l,TK_SEMICOLON)) eat(l);
     }
     expect(l,TK_RBRACE);
@@ -870,8 +873,10 @@ Node *parse_program(Lexer *l){
     while(!check(l,TK_EOF)){
         while(check(l,TK_NL)||check(l,TK_SEMICOLON)) eat(l);
         if(check(l,TK_EOF)) break;
+        int prev_pos=l->pos;
         if(cnt<256) tmp[cnt++]=parse_stmt(l);
-        else { eat(l); }
+        else eat(l);
+        if(l->pos==prev_pos){ g_parse_errors++; eat(l); }
         while(check(l,TK_NL)||check(l,TK_SEMICOLON)) eat(l);
     }
     g_has_parse_jmp = saved_jmp;

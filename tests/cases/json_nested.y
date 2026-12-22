@@ -1,0 +1,6 @@
+let doc = y.json.parse(`{"user":{"name":"Amina","roles":["admin","dev"]},"meta":{"active":true,"score":9.5,"tags":[1,2,3]}}`)
+y.println(doc.user.name)
+y.println(doc.user.roles[1])
+y.println(doc.meta.active)
+y.println(doc.meta.score)
+y.println(doc.meta.tags[2])
