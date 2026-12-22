@@ -67,5 +67,28 @@ printf 'y.println(1)\n' >"$TMP/ok.y"
 printf 'No issues found.\n' >"$TMP/ok.out"
 check check_clean_file   check 0 "$TMP/ok.out" $YS check "$TMP/ok.y"
 
+# --- C11 + megh.h backend (`ys -c --backend c`)
+cat >"$TMP/c_prog.y" <<'EOF'
+fn fib(n) {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+let t1 = y.tensor.from_array([1.0, 2.0, -3.0, 4.0])
+let r = y.tensor.relu(t1)
+y.println(fib(10))
+y.println(y.tensor.sum(r))
+let m1 = y.tensor.from_array([1.0, 2.0, 3.0, 4.0])
+let m2 = y.tensor.from_array([5.0, 6.0, 7.0, 8.0])
+let prod = y.tensor.matmul(m1, m2, 2, 2, 2)
+y.println(y.tensor.get(prod, 3))
+EOF
+printf '55\n7.0\n50.0\n' >"$TMP/c_prog.out"
+if $YS -c --backend c "$TMP/c_prog.y" -o "$TMP/c_prog_bin" >"$TMP/cerr" 2>&1; then
+    check c11_megh_backend c11 0 "$TMP/c_prog.out" "$TMP/c_prog_bin"
+else
+    echo "FAIL  c11_megh_backend [compile]: failed"; cat "$TMP/cerr" | head -8 | sed 's/^/      /'
+    fail=$((fail+1))
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

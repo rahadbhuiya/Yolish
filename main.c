@@ -249,6 +249,8 @@ static int ys_real_main(int argc,char **argv){
 
     /* normal interpret / compile */
     int   do_compile  = 0;
+    int   emit_c_only = 0;
+    int   backend_c   = 0;
     const char *infile = NULL;
     const char *outfile= NULL;
     Target target = TARGET_LINUX;
@@ -263,6 +265,13 @@ static int ys_real_main(int argc,char **argv){
     for(int i=1;i<argc;i++){
         if(strcmp(argv[i],"-c")==0||strcmp(argv[i],"--compile")==0){
             do_compile=1;
+        } else if(strcmp(argv[i],"--emit-c")==0){
+            emit_c_only=1;
+        } else if(strcmp(argv[i],"--backend")==0&&i+1<argc){
+            i++;
+            if(strcmp(argv[i],"c")==0) backend_c=1;
+            else if(strcmp(argv[i],"native")==0) backend_c=0;
+            else { fprintf(stderr,"ys: unknown backend '%s'\n",argv[i]); return 1; }
         } else if((strcmp(argv[i],"-o")==0||strcmp(argv[i],"--output")==0)&&i+1<argc){
             outfile=argv[++i];
         } else if(strcmp(argv[i],"--target")==0&&i+1<argc){
@@ -284,6 +293,13 @@ static int ys_real_main(int argc,char **argv){
     int n=0; char *src=ys_read_file(infile,&n);
     if(!src){ fprintf(stderr,"ys: cannot open '%s'\n",infile); return 1; }
 
+    char orig_cwd[512] = {0};
+#ifndef _WIN32
+    if (!getcwd(orig_cwd, sizeof(orig_cwd))) orig_cwd[0] = 0;
+#else
+    if (!GetCurrentDirectoryA(sizeof(orig_cwd), orig_cwd)) orig_cwd[0] = 0;
+#endif
+
     {   int last_sep=-1;
         for(int di=0;infile[di];di++) if(infile[di]=='/'||infile[di]=='\\') last_sep=di;
         if(last_sep>=0){
@@ -298,8 +314,22 @@ static int ys_real_main(int argc,char **argv){
     Lexer l; lex_init(&l,src,n);
     Node *prog=parse_program(&l);
     if(ys_parse_error_count()>0){
-        fprintf(stderr,"%s: %d syntax error(s); not %s\n",infile,ys_parse_error_count(),do_compile?"compiling":"running");
+        fprintf(stderr,"%s: %d syntax error(s); not %s\n",infile,ys_parse_error_count(),(do_compile||emit_c_only)?"compiling":"running");
         return 2;
+    }
+
+    if(emit_c_only){
+        char c_out[512];
+        if(!outfile){
+            const char *base=infile;
+            for(int di=0;infile[di];di++) if(infile[di]=='/'||infile[di]=='\\') base=infile+di+1;
+            snprintf(c_out,sizeof(c_out),"%s",base);
+            int ol=(int)strlen(c_out);
+            if(ol>2&&c_out[ol-2]=='.'&&c_out[ol-1]=='y') c_out[ol-2]=0;
+            strcat(c_out,".c");
+            outfile=c_out;
+        }
+        return ys_emit_c(prog,outfile);
     }
 
     if(do_compile){
@@ -314,6 +344,24 @@ static int ys_real_main(int argc,char **argv){
             if(target==TARGET_WINDOWS) strcat(out_buf,".exe");
             if(target==TARGET_EXPLOIDUS) strcat(out_buf,".fozu");
             outfile=out_buf;
+        }
+        if(backend_c){
+            char tmp_c[560];
+            snprintf(tmp_c,sizeof(tmp_c),"%s.ys_tmp.c",outfile);
+            if(ys_emit_c(prog,tmp_c)!=0) return 1;
+            char cmd[1600];
+            const char *cc = getenv("CC");
+            if(!cc || !cc[0]) cc = "cc";
+            const char *inc1 = orig_cwd[0] ? orig_cwd : ".";
+            snprintf(cmd,sizeof(cmd),"%s -std=c11 -O2 -I\"%s\" -I. \"%s\" -lm -pthread -o \"%s\"",
+                     cc, inc1, tmp_c, outfile);
+            int crc = system(cmd);
+            remove(tmp_c);
+            if(crc!=0){
+                fprintf(stderr,"ys: C11 backend failed (cc exit %d)\n",crc);
+                return 1;
+            }
+            return 0;
         }
         int rc=ys_compile(prog,target,outfile);
         if(rc!=0) return 1;
