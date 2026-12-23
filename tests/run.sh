@@ -107,12 +107,62 @@ try {
 } catch (e2) {
     y.println(e2)
 }
+
+@link("m")
+extern fn cos(x: float) -> float
+extern fn strlen(s: str) -> usize
+y.println(cos(0.0))
+y.println(strlen("yolish-ffi"))
+
+enum Color { Red, Green, Blue }
+y.println(Color.Green)
+
+let m = match 3 {
+    1 => 10,
+    2..5 if true => 20,
+    _ => 30
+}
+y.println(m)
+
+struct Vec2 { x, y }
+impl Vec2 {
+    fn add_y(self, d) {
+        return self.y + d
+    }
+}
+let v2 = Vec2 { x: 2, y: 5 }
+y.println(v2.add_y(3))
+
+let inc = fn(x) { return x + 1 }
+y.println(inc(9))
+
+let fpath = "/tmp/ys_c11_fs_test.txt"
+y.fs.write(fpath, "hello")
+y.fs.append(fpath, "-fs")
+y.println(y.fs.exists(fpath))
+y.println(y.fs.read(fpath))
+y.println(y.fs.delete(fpath))
 EOF
-printf '55\n7.0\n50.0\n35\nMegh\n42\ntrue\ndivision by zero\nboom\n' >"$TMP/c_prog.out"
+printf '55\n7.0\n50.0\n35\nMegh\n42\ntrue\ndivision by zero\nboom\n1.0\n10\n1\n20\n8\n10\ntrue\nhello-fs\ntrue\n' >"$TMP/c_prog.out"
 if $YS -c --backend c "$TMP/c_prog.y" -o "$TMP/c_prog_bin" >"$TMP/cerr" 2>&1; then
     check c11_megh_backend c11 0 "$TMP/c_prog.out" "$TMP/c_prog_bin"
 else
     echo "FAIL  c11_megh_backend [compile]: failed"; cat "$TMP/cerr" | head -8 | sed 's/^/      /'
+    fail=$((fail+1))
+fi
+
+if $YS check "$TMP/c_prog.y" >"$TMP/chk_out" 2>&1; then
+    pass=$((pass+1))
+else
+    echo "FAIL  checker_valid [check]: unexpected issues"; cat "$TMP/chk_out" | head -8 | sed 's/^/      /'
+    fail=$((fail+1))
+fi
+
+printf 'fn f(a, b) { return a + b }\nf(1)\n' >"$TMP/bad_arity.y"
+if ! $YS check "$TMP/bad_arity.y" >/dev/null 2>&1; then
+    pass=$((pass+1))
+else
+    echo "FAIL  checker_arity [check]: expected arity error"
     fail=$((fail+1))
 fi
 

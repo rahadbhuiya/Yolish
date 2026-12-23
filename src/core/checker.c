@@ -16,6 +16,37 @@ static int  g_check_errors = 0;
 static int  g_check_warnings = 0;
 static char g_check_file[512];
 
+typedef struct {
+    char name[64];
+    int  argc;
+} CheckFnSig;
+
+static CheckFnSig g_fnsigs[256];
+static int        g_fnsig_count = 0;
+
+static void register_fnsig(const char *name, int argc) {
+    if (!name || !name[0] || g_fnsig_count >= 256) return;
+    for (int i = 0; i < g_fnsig_count; i++) {
+        if (strcmp(g_fnsigs[i].name, name) == 0) {
+            g_fnsigs[i].argc = argc;
+            return;
+        }
+    }
+    snprintf(g_fnsigs[g_fnsig_count].name, 64, "%s", name);
+    g_fnsigs[g_fnsig_count].argc = argc;
+    g_fnsig_count++;
+}
+
+static int find_fnsig_argc(const char *name, int *out_argc) {
+    for (int i = 0; i < g_fnsig_count; i++) {
+        if (strcmp(g_fnsigs[i].name, name) == 0) {
+            *out_argc = g_fnsigs[i].argc;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Known builtins / namespaces that are always available */
 static const char *k_builtins[] = {
     "y","chan","process","sys","gc","assert","assert_eq","assert_neq",
@@ -81,8 +112,12 @@ static void check_expr(Node *n, CheckEnv *ce) {
         check_expr(n->right, ce);
         break;
     case ND_CALL:
-        /* check function name */
-        if(n->name[0] && !ce_defined(ce, n->name)) {
+        if (n->name[0] == '@' &&
+            (strcmp(n->name, "@link") == 0 || strcmp(n->name, "@include") == 0)) {
+            break;
+        }
+        /* check function name (only for non-method calls) */
+        if(!n->left && n->name[0] && !ce_defined(ce, n->name)) {
             /* check if it looks like a dotted builtin (y.println etc.) */
             int has_dot=0;
             for(int i=0;n->name[i];i++) if(n->name[i]=='.')has_dot=1;
@@ -90,6 +125,15 @@ static void check_expr(Node *n, CheckEnv *ce) {
                 char msg[128];
                 snprintf(msg,sizeof(msg),"possibly undefined function '%s'",n->name);
                 check_warn(n->line, n->column, msg);
+            }
+        }
+        if (!n->left && n->name[0]) {
+            int expected_argc = 0;
+            if (find_fnsig_argc(n->name, &expected_argc) && n->argc != expected_argc) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "function '%s' expects %d argument(s), got %d",
+                         n->name, expected_argc, n->argc);
+                check_error(n->line, n->column, msg);
             }
         }
         /* check args */
@@ -126,14 +170,20 @@ static void check_expr(Node *n, CheckEnv *ce) {
           if(n->body) check_stmt(n->body,&inner); }
         break;
     case ND_MATCH:
-        check_expr(n->left, ce);
-        for(int i=0;i<n->stmtc;i++) {
-            Node *arm=n->stmts[i];
+        if (n->cond) check_expr(n->cond, ce);
+        for(int i=0;i<n->argc;i++) {
+            Node *arm=n->arg_data[i];
             if(arm&&arm->kind==ND_MATCH_ARM){
                 CheckEnv inner=*ce;
-                if(arm->name[0]) ce_define(&inner,arm->name);
+                if (arm->left && arm->left->kind == ND_IDENT) {
+                    if (!(arm->left->name[0] == '_' && arm->left->name[1] == 0)) {
+                        ce_define(&inner, arm->left->name);
+                    }
+                } else if (arm->left) {
+                    check_expr(arm->left, ce);
+                }
                 if(arm->cond) check_expr(arm->cond,&inner);
-                if(arm->body) check_stmt(arm->body,&inner);
+                if(arm->right) check_stmt(arm->right,&inner);
             }
         }
         break;
@@ -154,12 +204,33 @@ static void check_stmt(Node *n, CheckEnv *ce) {
     if(!n) return;
     switch(n->kind) {
     case ND_LET:
-    case ND_VAR:
-        if(n->right) check_expr(n->right, ce);
+    case ND_VAR: {
+        Node *rhs = n->left ? n->left : n->right;
+        if(rhs) {
+            check_expr(rhs, ce);
+            if (n->type[0]) {
+                int bad = 0;
+                if (strcmp(n->type, "int") == 0 && (rhs->kind == ND_STR || rhs->kind == ND_BOOL || rhs->kind == ND_FLOAT)) bad = 1;
+                else if (strcmp(n->type, "float") == 0 && (rhs->kind == ND_STR || rhs->kind == ND_BOOL)) bad = 1;
+                else if (strcmp(n->type, "str") == 0 && (rhs->kind == ND_INT || rhs->kind == ND_FLOAT || rhs->kind == ND_BOOL)) bad = 1;
+                else if (strcmp(n->type, "bool") == 0 && (rhs->kind == ND_INT || rhs->kind == ND_FLOAT || rhs->kind == ND_STR)) bad = 1;
+                if (bad) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "type mismatch in '%s': annotated as '%s'", n->name, n->type);
+                    check_error(n->line, n->column, msg);
+                }
+            }
+        }
         ce_define(ce, n->name);
+        break;
+    }
+    case ND_EXTERN:
+        ce_define(ce, n->name);
+        register_fnsig(n->name, n->argc);
         break;
     case ND_FN:{
         ce_define(ce, n->name);
+        register_fnsig(n->name, n->argc);
         CheckEnv inner = *ce;
         /* function params stored in field_names */
         for(int i=0;i<n->argc&&i<8;i++)
@@ -183,9 +254,19 @@ static void check_stmt(Node *n, CheckEnv *ce) {
     case ND_IMPL:
         for(int i=0;i<n->stmtc;i++) check_stmt(n->stmts[i],ce);
         break;
-    case ND_BLOCK:
-        for(int i=0;i<n->stmtc;i++) check_stmt(n->stmts[i],ce);
+    case ND_BLOCK: {
+        int terminated = 0;
+        for(int i=0;i<n->stmtc;i++) {
+            Node *s = n->stmts[i];
+            if (terminated && s) {
+                check_warn(s->line, s->column, "unreachable code after return/throw");
+                terminated = 0;
+            }
+            check_stmt(s,ce);
+            if (s && (s->kind == ND_RETURN || s->kind == ND_THROW)) terminated = 1;
+        }
         break;
+    }
     case ND_IF:
         check_expr(n->cond, ce);
         if(n->then) check_stmt(n->then, ce);
@@ -196,7 +277,9 @@ static void check_stmt(Node *n, CheckEnv *ce) {
         if(n->body) check_stmt(n->body, ce);
         break;
     case ND_FOR:
-        check_expr(n->right, ce);
+        if (n->cond) check_expr(n->cond, ce);
+        else if (n->left) check_expr(n->left, ce);
+        else if (n->right) check_expr(n->right, ce);
         { CheckEnv inner=*ce; ce_define(&inner,n->name);
           if(n->body) check_stmt(n->body,&inner); }
         break;
@@ -230,6 +313,7 @@ int ys_check(Node *prog, const char *filename) {
     strncpy(g_check_file, filename, 511);
     g_check_errors = 0;
     g_check_warnings = 0;
+    g_fnsig_count = 0;
 
     CheckEnv ce; ce.count=0; ce.parent_start=0;
 
@@ -237,7 +321,8 @@ int ys_check(Node *prog, const char *filename) {
     for(int i=0; i<prog->stmtc; i++){
         Node *stmt=prog->stmts[i];
         if(!stmt) continue;
-        if(stmt->kind==ND_FN)     ce_define(&ce,stmt->name);
+        if(stmt->kind==ND_FN)     { ce_define(&ce,stmt->name); register_fnsig(stmt->name, stmt->argc); }
+        if(stmt->kind==ND_EXTERN) { ce_define(&ce,stmt->name); register_fnsig(stmt->name, stmt->argc); }
         if(stmt->kind==ND_STRUCT) ce_define(&ce,stmt->name);
         if(stmt->kind==ND_ENUM){
             ce_define(&ce,stmt->name);
