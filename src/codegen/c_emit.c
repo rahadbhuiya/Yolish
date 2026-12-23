@@ -23,6 +23,70 @@ static void cscope_add(CScope *s, const char *name) {
     }
 }
 
+typedef struct {
+    char enum_name[64];
+    char var_name[64];
+    int  val;
+} CEnumEntry;
+
+typedef struct {
+    char struct_name[64];
+    char method_name[64];
+    Node *fn;
+} CImplEntry;
+
+static CEnumEntry g_enums[256];
+static int        g_enum_count = 0;
+static CImplEntry g_impls[128];
+static int        g_impl_count = 0;
+static CScope     g_top_fns;
+static Node      *g_fnlits[128];
+static int        g_fnlit_count = 0;
+
+static int find_enum_val(const char *ename, const char *vname, int *out_val) {
+    for (int i = 0; i < g_enum_count; i++) {
+        if (strcmp(g_enums[i].enum_name, ename) == 0 &&
+            strcmp(g_enums[i].var_name, vname) == 0) {
+            *out_val = g_enums[i].val;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int has_impl_method(const char *mname) {
+    for (int i = 0; i < g_impl_count; i++) {
+        if (strcmp(g_impls[i].method_name, mname) == 0) return 1;
+    }
+    return 0;
+}
+
+static int find_fnlit_id(Node *n) {
+    for (int i = 0; i < g_fnlit_count; i++) {
+        if (g_fnlits[i] == n) return i;
+    }
+    return -1;
+}
+
+static void collect_fnlits(Node *n) {
+    if (!n) return;
+    if (n->kind == ND_FN_LIT && find_fnlit_id(n) < 0 && g_fnlit_count < 128) {
+        g_fnlits[g_fnlit_count++] = n;
+    }
+    collect_fnlits(n->left);
+    collect_fnlits(n->right);
+    collect_fnlits(n->cond);
+    collect_fnlits(n->then);
+    collect_fnlits(n->els);
+    collect_fnlits(n->body);
+    if (n->args) {
+        for (int i = 0; i < n->argc && i < 16; i++) collect_fnlits(n->args[i]);
+    }
+    if (n->stmts) {
+        for (int i = 0; i < n->stmtc; i++) collect_fnlits(n->stmts[i]);
+    }
+}
+
 static void emit_c_str_lit(FILE *out, const char *s) {
     fputc('"', out);
     if (s) {
@@ -165,6 +229,11 @@ static void emit_call(FILE *out, Node *n) {
         {"y.tensor.sum",        "ys_tensor_sum",        1},
         {"y.tensor.softmax",    "ys_tensor_softmax",    1},
         {"y.tensor.matmul",     "ys_tensor_matmul",     5},
+        {"y.fs.read",           "ys_fs_read",           1},
+        {"y.fs.write",          "ys_fs_write",          2},
+        {"y.fs.append",         "ys_fs_append",         2},
+        {"y.fs.exists",         "ys_fs_exists",         1},
+        {"y.fs.delete",         "ys_fs_delete",         1},
     };
     for (size_t i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++) {
         if (strcmp(cname, builtins[i].ys) == 0) {
@@ -177,6 +246,36 @@ static void emit_call(FILE *out, Node *n) {
             fputc(')', out);
             return;
         }
+    }
+
+    if (n->left && n->name[0] && has_impl_method(n->name)) {
+        int nargs = n->argc - start;
+        if (nargs < 0) nargs = 0;
+        fputs("ys_dispatch_method(", out);
+        emit_expr(out, n->left);
+        fputs(", ", out);
+        emit_c_str_lit(out, n->name);
+        fprintf(out, ", %d", nargs);
+        for (int i = start; i < n->argc; i++) {
+            fputs(", ", out);
+            emit_expr(out, n->args[i]);
+        }
+        fputc(')', out);
+        return;
+    }
+
+    if (!n->left && n->name[0] && !cscope_has(&g_top_fns, n->name)) {
+        int nargs = n->argc - start;
+        if (nargs < 0) nargs = 0;
+        fputs("ys_call_val(", out);
+        emit_ident(out, n->name);
+        fprintf(out, ", %d", nargs);
+        for (int i = start; i < n->argc; i++) {
+            fputs(", ", out);
+            emit_expr(out, n->args[i]);
+        }
+        fputc(')', out);
+        return;
     }
 
     fputs("ys_fn_", out);
@@ -274,12 +373,25 @@ static void emit_expr(FILE *out, Node *n) {
             fputc(')', out);
             break;
         case ND_DOT:
+            if (n->left && n->left->kind == ND_IDENT) {
+                int ev = 0;
+                if (find_enum_val(n->left->name, n->name, &ev)) {
+                    fprintf(out, "ys_int(%dLL)", ev);
+                    break;
+                }
+            }
             fputs("ys_struct_get(", out);
             emit_expr(out, n->left);
             fputs(", ", out);
             emit_c_str_lit(out, n->name);
             fputc(')', out);
             break;
+        case ND_FN_LIT: {
+            int fid = find_fnlit_id(n);
+            if (fid >= 0) fprintf(out, "ys_fn_val(ys_fnlit_%d)", fid);
+            else fputs("ys_nil()", out);
+            break;
+        }
         default:
             fputs("ys_nil()", out);
             break;
@@ -297,24 +409,129 @@ static void emit_block(FILE *out, Node *blk, CScope *sc, int ind) {
     }
 }
 
+static void emit_match_stmt(FILE *out, Node *n, const char *assign_var, int is_ret, CScope *sc, int ind) {
+    if (!n || n->kind != ND_MATCH) return;
+    emit_indent(out, ind);
+    fputs("{\n", out);
+    emit_indent(out, ind + 1);
+    fputs("YsVal _ys_subj = ", out);
+    emit_expr(out, n->cond);
+    fputs("; int _ys_matched = 0;\n", out);
+    for (int i = 0; i < n->argc; i++) {
+        Node *arm = n->arg_data[i];
+        if (!arm || arm->kind != ND_MATCH_ARM || !arm->left || !arm->right) continue;
+        Node *pat = arm->left;
+        Node *guard = arm->cond;
+        Node *body = arm->right;
+        int is_wild = (pat->kind == ND_IDENT && pat->name[0] == '_' && pat->name[1] == 0);
+        int is_bind = (pat->kind == ND_IDENT && !is_wild);
+        emit_indent(out, ind + 1);
+        fputs("if (!_ys_matched) {\n", out);
+        CScope arm_sc = *sc;
+        if (is_bind) {
+            emit_indent(out, ind + 2);
+            if (!cscope_has(&arm_sc, pat->name)) {
+                cscope_add(&arm_sc, pat->name);
+                fputs("YsVal ", out);
+            }
+            emit_ident(out, pat->name);
+            fputs(" = _ys_subj;\n", out);
+        }
+        emit_indent(out, ind + 2);
+        fputs("if (", out);
+        if (is_wild || is_bind) {
+            fputs("1", out);
+        } else if (pat->kind == ND_BINOP && pat->op == TK_DOTDOT) {
+            fputs("(ys_as_int(_ys_subj) >= ys_as_int(", out);
+            emit_expr(out, pat->left);
+            fputs(") && ys_as_int(_ys_subj) < ys_as_int(", out);
+            emit_expr(out, pat->right);
+            fputs("))", out);
+        } else {
+            fputs("ys_eq_raw(_ys_subj, ", out);
+            emit_expr(out, pat);
+            fputs(")", out);
+        }
+        if (guard) {
+            fputs(" && ys_truthy(", out);
+            emit_expr(out, guard);
+            fputc(')', out);
+        }
+        fputs(") {\n", out);
+        emit_indent(out, ind + 3);
+        fputs("_ys_matched = 1;\n", out);
+        if (body->kind == ND_BLOCK) {
+            emit_block(out, body, &arm_sc, ind + 3);
+        } else if (assign_var) {
+            emit_indent(out, ind + 3);
+            emit_ident(out, assign_var);
+            fputs(" = ", out);
+            emit_expr(out, body);
+            fputs(";\n", out);
+        } else if (is_ret) {
+            emit_indent(out, ind + 3);
+            if (sc->in_fn) {
+                fputs("{ YsVal _rv = ", out);
+                emit_expr(out, body);
+                fputs("; g_try_top = _saved_try; return _rv; }\n", out);
+            } else {
+                fputs("return ", out);
+                emit_expr(out, body);
+                fputs(";\n", out);
+            }
+        } else {
+            emit_stmt(out, body, &arm_sc, ind + 3);
+        }
+        emit_indent(out, ind + 2);
+        fputs("}\n", out);
+        emit_indent(out, ind + 1);
+        fputs("}\n", out);
+    }
+    emit_indent(out, ind);
+    fputs("}\n", out);
+}
+
 static void emit_stmt(FILE *out, Node *n, CScope *sc, int ind) {
     if (!n) return;
     switch (n->kind) {
         case ND_FN:
         case ND_STRUCT:
+        case ND_ENUM:
+        case ND_IMPL:
+        case ND_EXTERN:
+            break;
+        case ND_MATCH:
+            emit_match_stmt(out, n, NULL, 0, sc, ind);
+            break;
+        case ND_CALL:
+            if (n->name[0] == '@' &&
+                (strcmp(n->name, "@link") == 0 || strcmp(n->name, "@include") == 0)) {
+                break;
+            }
+            emit_indent(out, ind);
+            fputs("(void)", out);
+            emit_expr(out, n);
+            fputs(";\n", out);
             break;
         case ND_LET:
-        case ND_VAR:
+        case ND_VAR: {
+            Node *rhs = n->left ? n->left : n->right;
             emit_indent(out, ind);
             if (!cscope_has(sc, n->name)) {
                 cscope_add(sc, n->name);
                 fputs("YsVal ", out);
             }
             emit_ident(out, n->name);
-            fputs(" = ", out);
-            emit_expr(out, n->left ? n->left : n->right);
-            fputs(";\n", out);
+            if (rhs && rhs->kind == ND_MATCH) {
+                fputs(" = ys_nil();\n", out);
+                emit_match_stmt(out, rhs, n->name, 0, sc, ind);
+            } else {
+                fputs(" = ", out);
+                emit_expr(out, rhs);
+                fputs(";\n", out);
+            }
             break;
+        }
         case ND_ASSIGN:
             emit_indent(out, ind);
             if (n->left && n->left->kind == ND_IDENT) {
@@ -322,10 +539,16 @@ static void emit_stmt(FILE *out, Node *n, CScope *sc, int ind) {
                     cscope_add(sc, n->left->name);
                     fputs("YsVal ", out);
                 }
-                emit_ident(out, n->left->name);
-                fputs(" = ", out);
-                emit_expr(out, n->right);
-                fputs(";\n", out);
+                if (n->right && n->right->kind == ND_MATCH) {
+                    emit_ident(out, n->left->name);
+                    fputs(" = ys_nil();\n", out);
+                    emit_match_stmt(out, n->right, n->left->name, 0, sc, ind);
+                } else {
+                    emit_ident(out, n->left->name);
+                    fputs(" = ", out);
+                    emit_expr(out, n->right);
+                    fputs(";\n", out);
+                }
             } else if (n->left && n->left->kind == ND_DOT) {
                 fputs("ys_struct_set(", out);
                 emit_expr(out, n->left->left);
@@ -413,20 +636,26 @@ static void emit_stmt(FILE *out, Node *n, CScope *sc, int ind) {
                 fputs("}\n", out);
             }
             break;
-        case ND_RETURN:
+        case ND_RETURN: {
+            Node *rv = n->right ? n->right : n->left;
+            if (rv && rv->kind == ND_MATCH) {
+                emit_match_stmt(out, rv, NULL, 1, sc, ind);
+                break;
+            }
             emit_indent(out, ind);
             if (sc->in_fn) {
                 fputs("{ YsVal _rv = ", out);
-                if (n->right || n->left) emit_expr(out, n->right ? n->right : n->left);
+                if (rv) emit_expr(out, rv);
                 else fputs("ys_nil()", out);
                 fputs("; g_try_top = _saved_try; return _rv; }\n", out);
             } else {
                 fputs("return ", out);
-                if (n->right || n->left) emit_expr(out, n->right ? n->right : n->left);
+                if (rv) emit_expr(out, rv);
                 else fputs("ys_nil()", out);
                 fputs(";\n", out);
             }
             break;
+        }
         case ND_THROW:
             emit_indent(out, ind);
             fputs("ys_throw(", out);
@@ -499,9 +728,10 @@ static const char *C_PREAMBLE =
     "#include <string.h>\n\n"
     "static MeghArena *g_arena = NULL;\n\n"
     "typedef enum {\n"
-    "    YK_NIL = 0, YK_INT, YK_FLOAT, YK_BOOL, YK_STR, YK_ARR, YK_TENSOR, YK_BUF, YK_MAP, YK_STRUCT\n"
+    "    YK_NIL = 0, YK_INT, YK_FLOAT, YK_BOOL, YK_STR, YK_ARR, YK_TENSOR, YK_BUF, YK_MAP, YK_STRUCT, YK_FN\n"
     "} YsKind;\n\n"
     "typedef struct YsVal YsVal;\n"
+    "typedef YsVal (*YsFnPtr)(int argc, YsVal *argv);\n"
     "typedef struct { const char *name; YsVal *vals; const char **keys; int count; } YsStruct;\n"
     "typedef struct { YsVal *keys; YsVal *vals; int len; int cap; } YsMap;\n"
     "struct YsVal {\n"
@@ -515,6 +745,7 @@ static const char *C_PREAMBLE =
     "        struct { uint8_t *data; int len; } buf;\n"
     "        YsMap *map;\n"
     "        YsStruct *st;\n"
+    "        YsFnPtr fn;\n"
     "    };\n"
     "};\n\n"
     "static jmp_buf *g_try_stack[64];\n"
@@ -524,7 +755,17 @@ static const char *C_PREAMBLE =
     "static inline YsVal ys_int(int64_t x) { YsVal v = {0}; v.kind = YK_INT; v.i = x; return v; }\n"
     "static inline YsVal ys_float(double x) { YsVal v = {0}; v.kind = YK_FLOAT; v.f = x; return v; }\n"
     "static inline YsVal ys_bool(int x) { YsVal v = {0}; v.kind = YK_BOOL; v.i = x ? 1 : 0; return v; }\n"
-    "static inline YsVal ys_str(const char *s) { YsVal v = {0}; v.kind = YK_STR; v.s = s ? s : \"\"; return v; }\n\n"
+    "static inline YsVal ys_str(const char *s) { YsVal v = {0}; v.kind = YK_STR; v.s = s ? s : \"\"; return v; }\n"
+    "static inline YsVal ys_fn_val(YsFnPtr fn) { YsVal v = {0}; v.kind = YK_FN; v.fn = fn; return v; }\n"
+    "static YsVal ys_call_val(YsVal f, int argc, ...) {\n"
+    "    if (f.kind != YK_FN || !f.fn) return ys_nil();\n"
+    "    YsVal args[16]; int n = argc < 16 ? argc : 16;\n"
+    "    va_list ap; va_start(ap, argc);\n"
+    "    for (int i = 0; i < n; i++) args[i] = va_arg(ap, YsVal);\n"
+    "    va_end(ap);\n"
+    "    return f.fn(n, args);\n"
+    "}\n"
+    "static YsVal ys_dispatch_method(YsVal recv, const char *method, int argc, ...);\n\n"
     "static void ys_throw(YsVal v) {\n"
     "    g_throw_val = v;\n"
     "    if (g_try_top > 0) longjmp(*g_try_stack[g_try_top - 1], 1);\n"
@@ -541,6 +782,14 @@ static const char *C_PREAMBLE =
     "    if (v.kind == YK_INT || v.kind == YK_BOOL) return (double)v.i;\n"
     "    return 0.0;\n"
     "}\n"
+    "static inline void *ys_as_ptr(YsVal v) {\n"
+    "    if (v.kind == YK_BUF) return (void *)v.buf.data;\n"
+    "    if (v.kind == YK_TENSOR) return (void *)v.ten.data;\n"
+    "    if (v.kind == YK_STR) return (void *)v.s;\n"
+    "    if (v.kind == YK_INT) return (void *)(uintptr_t)v.i;\n"
+    "    return NULL;\n"
+    "}\n"
+    "static inline YsVal ys_ptr(void *p) { return ys_int((int64_t)(uintptr_t)p); }\n"
     "static inline int ys_truthy(YsVal v) {\n"
     "    if (v.kind == YK_NIL) return 0;\n"
     "    if (v.kind == YK_BOOL || v.kind == YK_INT) return v.i != 0;\n"
@@ -830,7 +1079,116 @@ static const char *C_PREAMBLE =
     "            for (int64_t j = 0; j < n; j++) out.ten.data[i * n + j] += aik * b.ten.data[p * n + j];\n"
     "        }\n"
     "    return out;\n"
+    "}\n"
+    "static YsVal ys_fs_read(YsVal path) {\n"
+    "    if (path.kind != YK_STR || !path.s[0]) ys_throw(ys_str(\"y.fs.read: invalid path\"));\n"
+    "    FILE *f = fopen(path.s, \"rb\");\n"
+    "    if (!f) ys_throw(ys_str(\"y.fs.read: cannot open file\"));\n"
+    "    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);\n"
+    "    if (sz < 0) { fclose(f); ys_throw(ys_str(\"y.fs.read: seek failed\")); }\n"
+    "    char *buf = (char *)megh_arena_alloc(g_arena, (size_t)sz + 1);\n"
+    "    if (sz > 0) { size_t n = fread(buf, 1, (size_t)sz, f); buf[n] = 0; } else { buf[0] = 0; }\n"
+    "    fclose(f);\n"
+    "    return ys_str(buf);\n"
+    "}\n"
+    "static YsVal ys_fs_write(YsVal path, YsVal content) {\n"
+    "    if (path.kind != YK_STR || !path.s[0]) ys_throw(ys_str(\"y.fs.write: invalid path\"));\n"
+    "    const char *s = (content.kind == YK_STR) ? content.s : \"\";\n"
+    "    FILE *f = fopen(path.s, \"wb\");\n"
+    "    if (!f) ys_throw(ys_str(\"y.fs.write: cannot open file\"));\n"
+    "    size_t len = strlen(s);\n"
+    "    if (len > 0) fwrite(s, 1, len, f);\n"
+    "    fclose(f);\n"
+    "    return ys_bool(1);\n"
+    "}\n"
+    "static YsVal ys_fs_append(YsVal path, YsVal content) {\n"
+    "    if (path.kind != YK_STR || !path.s[0]) ys_throw(ys_str(\"y.fs.append: invalid path\"));\n"
+    "    const char *s = (content.kind == YK_STR) ? content.s : \"\";\n"
+    "    FILE *f = fopen(path.s, \"ab\");\n"
+    "    if (!f) ys_throw(ys_str(\"y.fs.append: cannot open file\"));\n"
+    "    size_t len = strlen(s);\n"
+    "    if (len > 0) fwrite(s, 1, len, f);\n"
+    "    fclose(f);\n"
+    "    return ys_bool(1);\n"
+    "}\n"
+    "static YsVal ys_fs_exists(YsVal path) {\n"
+    "    if (path.kind != YK_STR || !path.s[0]) return ys_bool(0);\n"
+    "    FILE *f = fopen(path.s, \"rb\");\n"
+    "    if (f) { fclose(f); return ys_bool(1); }\n"
+    "    return ys_bool(0);\n"
+    "}\n"
+    "static YsVal ys_fs_delete(YsVal path) {\n"
+    "    if (path.kind != YK_STR || !path.s[0]) return ys_bool(0);\n"
+    "    return ys_bool(remove(path.s) == 0);\n"
     "}\n\n";
+
+static const char *ffi_c_type(const char *t) {
+    if (!t || strcmp(t, "int") == 0 || strcmp(t, "i64") == 0) return "int64_t";
+    if (strcmp(t, "i32") == 0 || strcmp(t, "c_int") == 0) return "int";
+    if (strcmp(t, "usize") == 0 || strcmp(t, "size_t") == 0) return "size_t";
+    if (strcmp(t, "float") == 0 || strcmp(t, "f64") == 0) return "double";
+    if (strcmp(t, "f32") == 0) return "float";
+    if (strcmp(t, "str") == 0) return "const char *";
+    if (strcmp(t, "ptr") == 0) return "void *";
+    if (strcmp(t, "bool") == 0) return "int";
+    if (strcmp(t, "void") == 0) return "void";
+    return "int64_t";
+}
+
+static void emit_ffi_arg(FILE *out, const char *t, int idx) {
+    if (t && (strcmp(t, "float") == 0 || strcmp(t, "f64") == 0))
+        fprintf(out, "ys_as_float(a%d)", idx);
+    else if (t && strcmp(t, "f32") == 0)
+        fprintf(out, "(float)ys_as_float(a%d)", idx);
+    else if (t && strcmp(t, "str") == 0)
+        fprintf(out, "(a%d.kind == YK_STR ? a%d.s : \"\")", idx, idx);
+    else if (t && strcmp(t, "ptr") == 0)
+        fprintf(out, "ys_as_ptr(a%d)", idx);
+    else if (t && strcmp(t, "bool") == 0)
+        fprintf(out, "ys_truthy(a%d)", idx);
+    else if (t && (strcmp(t, "i32") == 0 || strcmp(t, "c_int") == 0))
+        fprintf(out, "(int)ys_as_int(a%d)", idx);
+    else if (t && (strcmp(t, "usize") == 0 || strcmp(t, "size_t") == 0))
+        fprintf(out, "(size_t)ys_as_int(a%d)", idx);
+    else
+        fprintf(out, "ys_as_int(a%d)", idx);
+}
+
+static int is_std_c_symbol(const char *name) {
+    static const char *std_syms[] = {
+        "cos", "sin", "tan", "sqrt", "pow", "exp", "log", "fabs", "floor", "ceil",
+        "strlen", "strcmp", "puts", "printf", "malloc", "free", "atoi", "atof", "exit"
+    };
+    for (size_t i = 0; i < sizeof(std_syms) / sizeof(std_syms[0]); i++) {
+        if (strcmp(name, std_syms[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+void ys_collect_link_flags(Node *prog, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    buf[0] = 0;
+    if (!prog) return;
+    size_t used = 0;
+    for (int i = 0; i < prog->stmtc; i++) {
+        Node *st = prog->stmts[i];
+        if (!st || st->kind != ND_CALL || strcmp(st->name, "@link") != 0 || st->argc < 1) continue;
+        Node *arg = st->args[0];
+        if (!arg || arg->kind != ND_STR || !arg->sval || !arg->sval[0]) continue;
+        int safe = 1;
+        for (const char *p = arg->sval; *p; p++) {
+            char c = *p;
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '+')) {
+                safe = 0;
+                break;
+            }
+        }
+        if (!safe) continue;
+        int n = snprintf(buf + used, cap - used, " -l%s", arg->sval);
+        if (n > 0 && used + (size_t)n < cap) used += (size_t)n;
+    }
+}
 
 int ys_emit_c(Node *prog, const char *outfile) {
     FILE *out = (outfile && strcmp(outfile, "-") == 0) ? stdout : fopen(outfile, "w");
@@ -839,10 +1197,99 @@ int ys_emit_c(Node *prog, const char *outfile) {
         return 1;
     }
 
+    g_enum_count = 0;
+    g_impl_count = 0;
+    g_fnlit_count = 0;
+    cscope_reset(&g_top_fns, 0);
+    for (int i = 0; i < prog->stmtc; i++) {
+        Node *st = prog->stmts[i];
+        if (!st) continue;
+        if (st->kind == ND_FN || st->kind == ND_EXTERN) {
+            cscope_add(&g_top_fns, st->name);
+        } else if (st->kind == ND_ENUM) {
+            for (int v = 0; v < st->stmtc && g_enum_count < 256; v++) {
+                snprintf(g_enums[g_enum_count].enum_name, 64, "%s", st->name);
+                snprintf(g_enums[g_enum_count].var_name, 64, "%s", st->stmts[v]->name);
+                g_enums[g_enum_count].val = v;
+                g_enum_count++;
+            }
+        } else if (st->kind == ND_IMPL) {
+            for (int m = 0; m < st->stmtc && g_impl_count < 128; m++) {
+                Node *mfn = st->stmts[m];
+                if (mfn && mfn->kind == ND_FN) {
+                    snprintf(g_impls[g_impl_count].struct_name, 64, "%s", st->name);
+                    snprintf(g_impls[g_impl_count].method_name, 64, "%s", mfn->name);
+                    g_impls[g_impl_count].fn = mfn;
+                    g_impl_count++;
+                }
+            }
+        }
+    }
+    collect_fnlits(prog);
+
     fputs(C_PREAMBLE, out);
 
+    /* Optional @include directives */
+    for (int i = 0; i < prog->stmtc; i++) {
+        Node *st = prog->stmts[i];
+        if (st && st->kind == ND_CALL && strcmp(st->name, "@include") == 0 && st->argc >= 1) {
+            Node *arg = st->args[0];
+            if (arg && arg->kind == ND_STR && arg->sval && arg->sval[0]) {
+                if (arg->sval[0] == '<') fprintf(out, "#include %s\n", arg->sval);
+                else fprintf(out, "#include \"%s\"\n", arg->sval);
+            }
+        }
+    }
+
+    /* Native C FFI declarations and wrappers */
+    for (int i = 0; i < prog->stmtc; i++) {
+        Node *st = prog->stmts[i];
+        if (!st || st->kind != ND_EXTERN) continue;
+        const char *rt = ffi_c_type(st->type);
+        if (!is_std_c_symbol(st->name)) {
+            fprintf(out, "extern %s %s(", rt, st->name);
+            if (st->argc == 0) fputs("void", out);
+            for (int a = 0; a < st->argc; a++) {
+                if (a > 0) fputs(", ", out);
+                fputs(ffi_c_type(st->field_names[a]), out);
+            }
+            fputs(");\n", out);
+        }
+        fprintf(out, "static YsVal ys_fn_%s(", st->name);
+        if (st->argc == 0) fputs("void", out);
+        for (int a = 0; a < st->argc; a++) {
+            if (a > 0) fputs(", ", out);
+            fprintf(out, "YsVal a%d", a);
+        }
+        fputs(") {\n    ", out);
+        if (strcmp(st->type, "void") == 0) {
+            fprintf(out, "%s(", st->name);
+            for (int a = 0; a < st->argc; a++) {
+                if (a > 0) fputs(", ", out);
+                emit_ffi_arg(out, st->field_names[a], a);
+            }
+            fputs(");\n    return ys_nil();\n}\n\n", out);
+        } else {
+            if (strcmp(st->type, "float") == 0 || strcmp(st->type, "f64") == 0 || strcmp(st->type, "f32") == 0)
+                fprintf(out, "return ys_float((double)%s(", st->name);
+            else if (strcmp(st->type, "str") == 0)
+                fprintf(out, "return ys_str(%s(", st->name);
+            else if (strcmp(st->type, "ptr") == 0)
+                fprintf(out, "return ys_ptr(%s(", st->name);
+            else if (strcmp(st->type, "bool") == 0)
+                fprintf(out, "return ys_bool(%s(", st->name);
+            else
+                fprintf(out, "return ys_int((int64_t)%s(", st->name);
+            for (int a = 0; a < st->argc; a++) {
+                if (a > 0) fputs(", ", out);
+                emit_ffi_arg(out, st->field_names[a], a);
+            }
+            fputs("));\n}\n\n", out);
+        }
+    }
+
     int has_main_fn = 0;
-    /* Forward declarations for user functions */
+    /* Forward declarations for user functions, impl methods, and fn literals */
     for (int i = 0; i < prog->stmtc; i++) {
         Node *st = prog->stmts[i];
         if (st && st->kind == ND_FN) {
@@ -856,6 +1303,20 @@ int ys_emit_c(Node *prog, const char *outfile) {
             }
             fputs(");\n", out);
         }
+    }
+    for (int i = 0; i < g_impl_count; i++) {
+        Node *mfn = g_impls[i].fn;
+        fprintf(out, "static YsVal ys_impl_%s_%s(", g_impls[i].struct_name, g_impls[i].method_name);
+        if (mfn->argc == 0) fputs("void", out);
+        for (int a = 0; a < mfn->argc; a++) {
+            if (a > 0) fputs(", ", out);
+            fputs("YsVal ", out);
+            emit_ident(out, mfn->field_names[a]);
+        }
+        fputs(");\n", out);
+    }
+    for (int i = 0; i < g_fnlit_count; i++) {
+        fprintf(out, "static YsVal ys_fnlit_%d(int _argc, YsVal *_argv);\n", i);
     }
     fputc('\n', out);
 
@@ -878,6 +1339,63 @@ int ys_emit_c(Node *prog, const char *outfile) {
             fputs("    g_try_top = _saved_try;\n    return ys_nil();\n}\n\n", out);
         }
     }
+
+    /* Impl method bodies */
+    for (int i = 0; i < g_impl_count; i++) {
+        Node *mfn = g_impls[i].fn;
+        CScope sc;
+        cscope_reset(&sc, 1);
+        fprintf(out, "static YsVal ys_impl_%s_%s(", g_impls[i].struct_name, g_impls[i].method_name);
+        if (mfn->argc == 0) fputs("void", out);
+        for (int a = 0; a < mfn->argc; a++) {
+            if (a > 0) fputs(", ", out);
+            fputs("YsVal ", out);
+            emit_ident(out, mfn->field_names[a]);
+            cscope_add(&sc, mfn->field_names[a]);
+        }
+        fputs(") {\n    int _saved_try = g_try_top;\n", out);
+        emit_block(out, mfn->body, &sc, 1);
+        fputs("    g_try_top = _saved_try;\n    return ys_nil();\n}\n\n", out);
+    }
+
+    /* Function literal bodies */
+    for (int i = 0; i < g_fnlit_count; i++) {
+        Node *fn = g_fnlits[i];
+        CScope sc;
+        cscope_reset(&sc, 1);
+        fprintf(out, "static YsVal ys_fnlit_%d(int _argc, YsVal *_argv) {\n", i);
+        fputs("    int _saved_try = g_try_top;\n", out);
+        for (int a = 0; a < fn->argc; a++) {
+            fputs("    YsVal ", out);
+            emit_ident(out, fn->field_names[a]);
+            fprintf(out, " = (%d < _argc) ? _argv[%d] : ys_nil();\n", a, a);
+            cscope_add(&sc, fn->field_names[a]);
+        }
+        emit_block(out, fn->body, &sc, 1);
+        fputs("    g_try_top = _saved_try;\n    return ys_nil();\n}\n\n", out);
+    }
+
+    /* Runtime method dispatcher for impl blocks */
+    fputs("static YsVal ys_dispatch_method(YsVal recv, const char *method, int argc, ...) {\n", out);
+    fputs("    YsVal args[16]; int n = argc < 16 ? argc : 16;\n", out);
+    fputs("    va_list ap; va_start(ap, argc);\n", out);
+    fputs("    for (int i = 0; i < n; i++) args[i] = va_arg(ap, YsVal);\n", out);
+    fputs("    va_end(ap);\n", out);
+    fputs("    if (recv.kind != YK_STRUCT || !recv.st || !recv.st->name) return ys_nil();\n", out);
+    for (int i = 0; i < g_impl_count; i++) {
+        Node *mfn = g_impls[i].fn;
+        fprintf(out, "    if (strcmp(recv.st->name, \"%s\") == 0 && strcmp(method, \"%s\") == 0) {\n",
+                g_impls[i].struct_name, g_impls[i].method_name);
+        fprintf(out, "        return ys_impl_%s_%s(", g_impls[i].struct_name, g_impls[i].method_name);
+        if (mfn->argc > 0) {
+            fputs("recv", out);
+            for (int a = 1; a < mfn->argc; a++) {
+                fprintf(out, ", (%d < n) ? args[%d] : ys_nil()", a - 1, a - 1);
+            }
+        }
+        fputs(");\n    }\n", out);
+    }
+    fputs("    return ys_nil();\n}\n\n", out);
 
     /* C entry point */
     fputs("int main(void) {\n", out);
