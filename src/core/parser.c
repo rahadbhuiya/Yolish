@@ -14,7 +14,7 @@ void ys_parse_error_reset(void){ g_parse_errors=0; }
 static int g_parse_depth=0;
 static jmp_buf g_parse_jmp;
 static int g_has_parse_jmp=0;
-#define YS_MAX_PARSE_DEPTH 512
+#define YS_MAX_PARSE_DEPTH 256
 static void parse_depth_enter(void){
     if(++g_parse_depth>YS_MAX_PARSE_DEPTH){
         extern char g_src_file[512];
@@ -651,6 +651,14 @@ static Node *parse_stmt_impl(Lexer *l){
             ann_arg[al2]=0;
             if(check(l,TK_RPAREN)) eat(l);
         }
+        if(strcmp(ann_name,"link")==0 || strcmp(ann_name,"include")==0){
+            Node *dc=alloc_node(ND_CALL);
+            snprintf(dc->name,64,"@%s",ann_name);
+            Node *sa=alloc_node(ND_STR);
+            node_set_sval(sa,ann_arg,(int)strlen(ann_arg));
+            dc->arg_data[0]=sa; dc->args=dc->arg_data; dc->argc=1;
+            return dc;
+        }
         while(check(l,TK_NL)) eat(l);
         /* next statement must be fn */
         if(!check(l,TK_FN)){
@@ -686,6 +694,53 @@ static Node *parse_stmt_impl(Lexer *l){
         expect(l,TK_RPAREN);
         if(check(l,TK_ARROW)){eat(l);eat(l);}
         n->body=parse_block(l);
+        return n;
+    }
+
+    /* extern fn name(p1: type, ...) -> ret_type */
+    if(t.kind==TK_EXTERN){
+        eat(l);
+        if(check(l,TK_FN)) eat(l);
+        Node *n=alloc_node(ND_EXTERN);
+        Token nm=expect(l,TK_IDENT);
+        int nl=nm.len<63?nm.len:63;
+        for(int i=0;i<nl;i++) n->name[i]=nm.start[i];
+        n->name[nl]=0;
+        expect(l,TK_LPAREN);
+        int nparams=0;
+        while(!check(l,TK_RPAREN)&&!check(l,TK_EOF)&&nparams<8){
+            while(check(l,TK_NL)) eat(l);
+            if(check(l,TK_RPAREN)) break;
+            if(check(l,TK_IDENT)){
+                eat(l);
+                snprintf(n->field_names[nparams],32,"int");
+                if(check(l,TK_COLON)){
+                    eat(l);
+                    if(check(l,TK_IDENT)){
+                        Token ty=eat(l);
+                        int tl=ty.len<31?ty.len:31;
+                        for(int i=0;i<tl;i++) n->field_names[nparams][i]=ty.start[i];
+                        n->field_names[nparams][tl]=0;
+                    }
+                }
+                nparams++;
+            } else {
+                eat(l);
+            }
+            if(!match_tk(l,TK_COMMA)) break;
+        }
+        n->argc=nparams;
+        expect(l,TK_RPAREN);
+        snprintf(n->type,32,"int");
+        if(check(l,TK_ARROW)){
+            eat(l);
+            if(check(l,TK_IDENT)){
+                Token rt=eat(l);
+                int rl=rt.len<31?rt.len:31;
+                for(int i=0;i<rl;i++) n->type[i]=rt.start[i];
+                n->type[rl]=0;
+            }
+        }
         return n;
     }
 

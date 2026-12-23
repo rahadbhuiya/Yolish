@@ -354,7 +354,7 @@ static int g_bcompile_depth = 0;
 static void compile_node_inner(Node *n);
 static void compile_node(Node *n){
     if(!n) return;
-    if(++g_bcompile_depth > 512){
+    if(++g_bcompile_depth > 96){
         if(CUR) CUR->had_error = 1;
         g_bcompile_depth--;
         return;

@@ -29,7 +29,7 @@ typedef enum {
     TK_FOR, TK_IN, TK_RETURN, TK_STRUCT, TK_IMPL,
     TK_MATCH, TK_UNSAFE, TK_TRUE, TK_FALSE, TK_IMPORT,
     TK_TRY, TK_CATCH, TK_THROW, TK_AS,
-    TK_BREAK, TK_CONTINUE, TK_ENUM, TK_TEST, TK_SPAWN,
+    TK_BREAK, TK_CONTINUE, TK_ENUM, TK_TEST, TK_SPAWN, TK_EXTERN,
     TK_PLUS, TK_MINUS, TK_STAR, TK_SLASH, TK_PERCENT,
     TK_EQ, TK_EQEQ, TK_NEQ, TK_LT, TK_GT, TK_LTE, TK_GTE,
     TK_AND, TK_OR, TK_NOT, TK_ARROW, TK_FAT_ARROW, TK_DOTDOT, TK_DOT,
@@ -62,7 +62,7 @@ typedef enum {
     ND_IMPL,
     ND_MATCH_ARM,
     ND_ENUM, 
-    ND_TEST, ND_SPAWN,
+    ND_TEST, ND_SPAWN, ND_EXTERN,
     ND_VM_VALUE,
 } NodeKind;
 
@@ -184,6 +184,7 @@ extern char g_src_dir[512];
 typedef enum { TARGET_LINUX, TARGET_WINDOWS, TARGET_MACOS, TARGET_EXPLOIDUS } Target;
 int ys_compile(Node *prog, Target target, const char *outfile);
 int ys_emit_c(Node *prog, const char *outfile);
+void ys_collect_link_flags(Node *prog, char *buf, size_t cap);
 
 extern _Thread_local int  g_throwing;
 extern _Thread_local int  g_returning;

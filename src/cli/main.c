@@ -349,12 +349,14 @@ static int ys_real_main(int argc,char **argv){
             char tmp_c[560];
             snprintf(tmp_c,sizeof(tmp_c),"%s.ys_tmp.c",outfile);
             if(ys_emit_c(prog,tmp_c)!=0) return 1;
-            char cmd[1600];
+            char link_flags[512];
+            ys_collect_link_flags(prog, link_flags, sizeof(link_flags));
+            char cmd[2048];
             const char *cc = getenv("CC");
             if(!cc || !cc[0]) cc = "cc";
             const char *inc1 = orig_cwd[0] ? orig_cwd : ".";
-            snprintf(cmd,sizeof(cmd),"%s -std=c11 -O2 -I\"%s/include\" -I\"%s\" -Iinclude -I. \"%s\" -lm -pthread -o \"%s\"",
-                     cc, inc1, inc1, tmp_c, outfile);
+            snprintf(cmd,sizeof(cmd),"%s -std=c11 -O2 -I\"%s/include\" -I\"%s\" -Iinclude -I. \"%s\" -lm -pthread%s -o \"%s\"",
+                     cc, inc1, inc1, tmp_c, link_flags, outfile);
             int crc = system(cmd);
             remove(tmp_c);
             if(crc!=0){
