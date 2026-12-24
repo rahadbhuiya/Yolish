@@ -158,12 +158,20 @@ y.println(y.int("123") + 1)
 y.println(y.math.sqrt(16.0))
 y.println(y.string.contains("yolish-c11", "c11"))
 y.println(y.string.trim("  ok  "))
-let j = y.json.parse("{\"user\":{\"name\":\"rahad\",\"score\":42}}")
+let j = y.json.parse(`{"user":{"name":"rahad","score":42}}`)
 y.println(j.user.name)
 y.println(j.user.score)
 y.println(y.json.stringify([1, "two", true]))
+var arr = [10, 20]
+arr = y.array.push(arr, 30)
+arr = y.array.push(arr, 40)
+arr = y.array.pop(arr)
+let sl = y.array.slice(arr, 1, 3)
+y.println(y.array.join(sl, "-"))
+let who = "yolish"
+y.println("hi {who} #{1 + 2}")
 EOF
-printf '42\n123\n55\n7.0\n50.0\n35\nMegh\n42\ntrue\ndivision by zero\nboom\n1.0\n10\n1\n20\n8\n10\ntrue\nhello-fs\ntrue\n99\n124\n4.0\ntrue\nok\nrahad\n42\n[1, "two", true]\n' >"$TMP/c_prog.out"
+printf '42\n123\n55\n7.0\n50.0\n35\nMegh\n42\ntrue\ndivision by zero\nboom\n1.0\n10\n1\n20\n8\n10\ntrue\nhello-fs\ntrue\n99\n124\n4.0\ntrue\nok\nrahad\n42\n[1, "two", true]\n20-30\nhi yolish #3\n' >"$TMP/c_prog.out"
 if $YS -c --backend c "$TMP/c_prog.y" -o "$TMP/c_prog_bin" >"$TMP/cerr" 2>&1; then
     check c11_megh_backend c11 0 "$TMP/c_prog.out" "$TMP/c_prog_bin"
 else
@@ -232,6 +240,17 @@ else
     echo "FAIL  ys_fmt [fmt]: failed"
     fail=$((fail+1))
 fi
+
+# --- process.spawn rejects shell metacharacters (injection hardening)
+cat >"$TMP/spawn_inj.y" <<'EOF'
+try {
+    y.println(process.spawn("echo ok; echo pwned"))
+} catch (e) {
+    y.println("blocked")
+}
+EOF
+printf 'blocked\n' >"$TMP/spawn_inj.out"
+check spawn_no_shell_inject interp 0 "$TMP/spawn_inj.out" $YS "$TMP/spawn_inj.y"
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

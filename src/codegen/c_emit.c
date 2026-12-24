@@ -343,6 +343,17 @@ static void emit_call(FILE *out, Node *n) {
         {"y.trim",              "ys_str_trim",          1},
         {"y.json.parse",        "ys_json_parse",        1},
         {"y.json.stringify",    "ys_json_stringify",    1},
+        {"y.array.push",        "ys_arr_push",          2},
+        {"y.push",              "ys_arr_push",          2},
+        {"push",                "ys_arr_push",          2},
+        {"y.array.pop",         "ys_arr_pop",           1},
+        {"y.pop",               "ys_arr_pop",           1},
+        {"pop",                 "ys_arr_pop",           1},
+        {"y.array.slice",       "ys_arr_slice",         3},
+        {"y.array.reverse",     "ys_arr_reverse",       1},
+        {"y.reverse",           "ys_arr_reverse",       1},
+        {"y.array.join",        "ys_arr_join",          2},
+        {"y.join",              "ys_arr_join",          2},
     };
     for (size_t i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++) {
         if (strcmp(cname, builtins[i].ys) == 0) {
@@ -418,11 +429,88 @@ static void emit_expr(FILE *out, Node *n) {
         case ND_BOOL:
             fprintf(out, "ys_bool(%d)", n->ival ? 1 : 0);
             break;
-        case ND_STR:
-            fputs("ys_str(", out);
-            emit_c_str_lit(out, n->sval);
+        case ND_STR: {
+            const char *sv = n->sval ? n->sval : "";
+            if ((unsigned char)sv[0] == 1) {
+                fputs("ys_str(", out);
+                emit_c_str_lit(out, sv + 1);
+                fputc(')', out);
+                break;
+            }
+            if (!strchr(sv, '{')) {
+                fputs("ys_str(", out);
+                emit_c_str_lit(out, sv);
+                fputc(')', out);
+                break;
+            }
+            /* Count segments first so we can emit ys_str_join_n(N, seg0, ...) cleanly */
+            int seg_count = 0;
+            const char *p = sv;
+            while (*p) {
+                const char *lb = strchr(p, '{');
+                if (!lb) { seg_count++; break; }
+                if (lb > p) seg_count++;
+                const char *rb = strchr(lb + 1, '}');
+                if (!rb) { seg_count++; break; }
+                seg_count++;
+                p = rb + 1;
+            }
+            if (seg_count == 0) { fputs("ys_str(\"\")", out); break; }
+            fprintf(out, "ys_str_join_n(%d", seg_count);
+            p = sv;
+            while (*p) {
+                const char *lb = strchr(p, '{');
+                if (!lb) {
+                    fputs(", ys_str(", out);
+                    emit_c_str_lit(out, p);
+                    fputc(')', out);
+                    break;
+                }
+                if (lb > p) {
+                    size_t lit_len = (size_t)(lb - p);
+                    char *lit = (char *)malloc(lit_len + 1);
+                    if (lit) { memcpy(lit, p, lit_len); lit[lit_len] = 0; }
+                    fputs(", ys_str(", out);
+                    emit_c_str_lit(out, lit ? lit : "");
+                    fputc(')', out);
+                    free(lit);
+                }
+                const char *rb = strchr(lb + 1, '}');
+                if (!rb) {
+                    fputs(", ys_str(", out);
+                    emit_c_str_lit(out, lb);
+                    fputc(')', out);
+                    break;
+                }
+                size_t elen = (size_t)(rb - (lb + 1));
+                int all_digits = (elen > 0);
+                for (size_t di = 0; di < elen; di++) {
+                    if (lb[1 + di] < '0' || lb[1 + di] > '9') { all_digits = 0; break; }
+                }
+                if (all_digits) {
+                    fputs(", ys_str(\"{", out);
+                    for (size_t di = 0; di < elen; di++) fputc(lb[1 + di], out);
+                    fputs("}\")", out);
+                    p = rb + 1;
+                    continue;
+                }
+                char *expr_src = (char *)malloc(elen + 1);
+                if (expr_src) { memcpy(expr_src, lb + 1, elen); expr_src[elen] = 0; }
+                Lexer sub_lex;
+                lex_init(&sub_lex, expr_src ? expr_src : "", (int)elen);
+                parser_pool_save();
+                Node *sub = parse_program(&sub_lex);
+                Node *expr_node = (sub && sub->stmtc > 0) ? sub->stmts[0] : NULL;
+                fputs(", ", out);
+                if (expr_node) emit_expr(out, expr_node);
+                else fputs("ys_str(\"\")", out);
+                parser_pool_restore();
+                free(expr_src);
+                p = rb + 1;
+            }
             fputc(')', out);
             break;
+        }
         case ND_IDENT:
             if (strcmp(n->name, "nil") == 0) fputs("ys_nil()", out);
             else emit_ident(out, n->name);

@@ -43,6 +43,81 @@
 
 #include "eval_internal.h"
 
+#ifndef _WIN32
+static int ys_split_cmd_argv(const char *cmd, char ***out_argv, char **out_buf) {
+    if (!cmd || !*cmd) return -1;
+    for (const char *p = cmd; *p; p++) {
+        if (*p == ';' || *p == '|' || *p == '&' || *p == '`' ||
+            *p == '$' || *p == '>' || *p == '<' || *p == '\n' || *p == '\r') {
+            return -2;
+        }
+    }
+    size_t len = strlen(cmd);
+    char *buf = (char *)malloc(len + 1);
+    if (!buf) return -1;
+    int cap = 16, n = 0;
+    char **av = (char **)calloc((size_t)cap, sizeof(char *));
+    if (!av) { free(buf); return -1; }
+    const char *s = cmd;
+    char *d = buf;
+    while (*s) {
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s) break;
+        if (n + 2 >= cap) {
+            cap *= 2;
+            char **nav = (char **)realloc(av, (size_t)cap * sizeof(char *));
+            if (!nav) { free(av); free(buf); return -1; }
+            av = nav;
+        }
+        av[n++] = d;
+        char q = 0;
+        while (*s && (q || (*s != ' ' && *s != '\t'))) {
+            if (!q && (*s == '"' || *s == '\'')) { q = *s++; continue; }
+            if (q && *s == q) { q = 0; s++; continue; }
+            *d++ = *s++;
+        }
+        *d++ = 0;
+        if (q) { free(av); free(buf); return -1; }
+    }
+    if (n == 0) { free(av); free(buf); return -1; }
+    av[n] = NULL;
+    *out_argv = av;
+    *out_buf = buf;
+    return n;
+}
+
+static int ys_exec_capture(char *const av[], YsStrBuf *sb, int *exit_code) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid == 0) {
+        close(pfd[0]);
+        if (sb) dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        execvp(av[0], av);
+        _exit(127);
+    }
+    close(pfd[1]);
+    if (sb) {
+        char chunk[4096];
+        ssize_t nr;
+        while ((nr = read(pfd[0], chunk, sizeof(chunk))) > 0) {
+            ys_sb_grow(sb, sb->len + (int)nr + 1);
+            if (sb->data && sb->len + (int)nr < sb->cap) {
+                memcpy(sb->data + sb->len, chunk, (size_t)nr);
+                sb->len += (int)nr;
+                sb->data[sb->len] = 0;
+            }
+        }
+    }
+    close(pfd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (exit_code) *exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return 0;
+}
+#endif
 
 Val ys_sys_builtin(const char *name, Node **args, int argc, Env *env, int *handled) {
     *handled = 1;
@@ -191,17 +266,31 @@ Val ys_sys_builtin(const char *name, Node **args, int argc, Env *env, int *handl
 #endif
     }
 
-    /* process.spawn(cmd) → string (stdout captured, dynamic buffer) */
+    /* process.spawn(cmd) → string (direct execvp without shell on POSIX) */
     if(strcmp_u(name,"process.spawn")==0){
         int s=(argc>1)?1:0;
         Val cmd_v=eval_node(args[s],env);
         if(g_throwing) return make_nil();
         if(cmd_v.type!=YS_STR) return ys_throw_msg("process.spawn: command must be a string");
 #ifndef _WIN32
-        FILE *pp=popen(cmd_v.sval,"r");
+        char **av = NULL;
+        char *buf = NULL;
+        int rc = ys_split_cmd_argv(cmd_v.sval, &av, &buf);
+        if (rc == -2) return ys_throw_msg("process.spawn: shell metacharacters not allowed (use process.spawn_exec)");
+        if (rc < 0) return ys_throw_msg("process.spawn: invalid command");
+        YsStrBuf sb; ys_sb_init(&sb);
+        int code = 0;
+        int ex = ys_exec_capture(av, &sb, &code);
+        free(av); free(buf);
+        if (ex != 0 || (code == 127 && sb.len == 0)) {
+            ys_sb_free(&sb);
+            return ys_throw_msg("process.spawn: execvp failed");
+        }
+        Val out = make_str_n(sb.data ? sb.data : "", sb.len);
+        ys_sb_free(&sb);
+        return out;
 #else
         FILE *pp=_popen(cmd_v.sval,"r");
-#endif
         if(!pp){ g_throwing=1; snprintf(g_throw_msg,sizeof(g_throw_msg),"process.spawn: failed to run '%.100s'",cmd_v.sval); return make_nil(); }
         YsStrBuf sb; ys_sb_init(&sb);
         char chunk[4096]; size_t nr;
@@ -213,14 +302,11 @@ Val ys_sys_builtin(const char *name, Node **args, int argc, Env *env, int *handl
                 sb.data[sb.len] = 0;
             }
         }
-#ifndef _WIN32
-        pclose(pp);
-#else
         _pclose(pp);
-#endif
         Val out = make_str_n(sb.data ? sb.data : "", sb.len);
         ys_sb_free(&sb);
         return out;
+#endif
     }
 
     /* process.spawn_exec(prog, args) → string (direct execvp without shell) */
@@ -286,13 +372,26 @@ Val ys_sys_builtin(const char *name, Node **args, int argc, Env *env, int *handl
 #endif
     }
 
-    /* process.spawn_code(cmd) → int (exit code) */
+    /* process.spawn_code(cmd) → int (exit code, direct execvp on POSIX) */
     if(strcmp_u(name,"process.spawn_code")==0){
         int s=(argc>1)?1:0;
         Val cmd_v=eval_node(args[s],env);
         if(g_throwing) return make_nil();
+        if(cmd_v.type!=YS_STR) return ys_throw_msg("process.spawn_code: command must be a string");
+#ifndef _WIN32
+        char **av = NULL;
+        char *buf = NULL;
+        int rc = ys_split_cmd_argv(cmd_v.sval, &av, &buf);
+        if (rc == -2) return ys_throw_msg("process.spawn_code: shell metacharacters not allowed");
+        if (rc < 0) return ys_throw_msg("process.spawn_code: invalid command");
+        int code = 0;
+        int ex = ys_exec_capture(av, NULL, &code);
+        free(av); free(buf);
+        return make_int(ex == 0 ? code : -1);
+#else
         int code=system(cmd_v.sval);
         return make_int(code);
+#endif
     }
 
     /* process.env(key) → string or nil */
