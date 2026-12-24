@@ -2,6 +2,7 @@
 
 #include "yolish.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define MAX_NAMES 512
@@ -308,6 +309,65 @@ static void check_stmt(Node *n, CheckEnv *ce) {
     }
 }
 
+static void check_prepopulate(Node *prog, CheckEnv *ce, const char *cur_dir, int depth) {
+    if (!prog || depth > 16) return;
+    for (int i = 0; i < prog->stmtc; i++) {
+        Node *stmt = prog->stmts[i];
+        if (!stmt) continue;
+        if (stmt->kind == ND_FN)     { ce_define(ce, stmt->name); register_fnsig(stmt->name, stmt->argc); }
+        if (stmt->kind == ND_EXTERN) { ce_define(ce, stmt->name); register_fnsig(stmt->name, stmt->argc); }
+        if (stmt->kind == ND_STRUCT) ce_define(ce, stmt->name);
+        if (stmt->kind == ND_ENUM) {
+            ce_define(ce, stmt->name);
+            for (int j = 0; j < stmt->stmtc; j++) {
+                char q[128];
+                snprintf(q, sizeof(q), "%s.%s", stmt->name, stmt->stmts[j]->name);
+                ce_define(ce, q);
+                ce_define(ce, stmt->stmts[j]->name);
+            }
+        }
+        if (stmt->kind == ND_IMPORT && stmt->sval && stmt->sval[0]) {
+            char resolved[512];
+            if (stmt->sval[0] == '/' || stmt->sval[0] == '\\' || (stmt->sval[0] && stmt->sval[1] == ':')) {
+                snprintf(resolved, sizeof(resolved), "%s", stmt->sval);
+            } else if (cur_dir && cur_dir[0]) {
+                snprintf(resolved, sizeof(resolved), "%s/%s", cur_dir, stmt->sval);
+            } else {
+                snprintf(resolved, sizeof(resolved), "%s", stmt->sval);
+            }
+            FILE *f = fopen(resolved, "rb");
+            if (!f) continue;
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (sz > 0 && sz <= 1048576) {
+                char *buf = (char *)malloc((size_t)sz + 1);
+                if (buf) {
+                    size_t nr = fread(buf, 1, (size_t)sz, f);
+                    buf[nr] = 0;
+                    Lexer il;
+                    lex_init(&il, buf, (int)nr);
+                    int err0 = ys_parse_error_count();
+                    Node *iprog = parse_program(&il);
+                    if (iprog && ys_parse_error_count() == err0) {
+                        char next_dir[512] = {0};
+                        snprintf(next_dir, sizeof(next_dir), "%s", resolved);
+                        int last = -1;
+                        for (int c = 0; next_dir[c]; c++) {
+                            if (next_dir[c] == '/' || next_dir[c] == '\\') last = c;
+                        }
+                        if (last >= 0) next_dir[last] = 0;
+                        else next_dir[0] = 0;
+                        check_prepopulate(iprog, ce, next_dir, depth + 1);
+                    }
+                    free(buf);
+                }
+            }
+            fclose(f);
+        }
+    }
+}
+
 int ys_check(Node *prog, const char *filename) {
     (void)check_error; /* suppress unused warning */
     strncpy(g_check_file, filename, 511);
@@ -317,23 +377,19 @@ int ys_check(Node *prog, const char *filename) {
 
     CheckEnv ce; ce.count=0; ce.parent_start=0;
 
-    /* Pre-populate with all top-level definitions (two-pass) */
-    for(int i=0; i<prog->stmtc; i++){
-        Node *stmt=prog->stmts[i];
-        if(!stmt) continue;
-        if(stmt->kind==ND_FN)     { ce_define(&ce,stmt->name); register_fnsig(stmt->name, stmt->argc); }
-        if(stmt->kind==ND_EXTERN) { ce_define(&ce,stmt->name); register_fnsig(stmt->name, stmt->argc); }
-        if(stmt->kind==ND_STRUCT) ce_define(&ce,stmt->name);
-        if(stmt->kind==ND_ENUM){
-            ce_define(&ce,stmt->name);
-            for(int j=0;j<stmt->stmtc;j++){
-                char q[128];
-                snprintf(q,sizeof(q),"%s.%s",stmt->name,stmt->stmts[j]->name);
-                ce_define(&ce,q);
-                ce_define(&ce,stmt->stmts[j]->name);
-            }
+    char base_dir[512] = {0};
+    if (filename) {
+        snprintf(base_dir, sizeof(base_dir), "%s", filename);
+        int last = -1;
+        for (int c = 0; base_dir[c]; c++) {
+            if (base_dir[c] == '/' || base_dir[c] == '\\') last = c;
         }
+        if (last >= 0) base_dir[last] = 0;
+        else base_dir[0] = 0;
     }
+
+    /* Pre-populate with all top-level and imported definitions (two-pass) */
+    check_prepopulate(prog, &ce, base_dir, 0);
 
     /* Second pass: full check */
     for(int i=0; i<prog->stmtc; i++)

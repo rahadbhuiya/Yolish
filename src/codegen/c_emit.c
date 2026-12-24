@@ -41,6 +41,7 @@ static CImplEntry g_impls[128];
 static int        g_impl_count = 0;
 static CScope     g_top_fns;
 static Node      *g_fnlits[128];
+static CScope     g_fnlit_caps[128];
 static int        g_fnlit_count = 0;
 
 static int find_enum_val(const char *ename, const char *vname, int *out_val) {
@@ -68,22 +69,107 @@ static int find_fnlit_id(Node *n) {
     return -1;
 }
 
-static void collect_fnlits(Node *n) {
-    if (!n) return;
+static void collect_fnlits_scoped(Node *n, CScope *sc, int depth) {
+    if (!n || depth > 96) return;
     if (n->kind == ND_FN_LIT && find_fnlit_id(n) < 0 && g_fnlit_count < 128) {
-        g_fnlits[g_fnlit_count++] = n;
+        int id = g_fnlit_count++;
+        g_fnlits[id] = n;
+        cscope_reset(&g_fnlit_caps[id], 1);
+        if (sc) {
+            for (int i = 0; i < sc->count; i++) {
+                int is_param = 0;
+                for (int p = 0; p < n->argc && p < 8; p++) {
+                    if (strcmp(sc->names[i], n->field_names[p]) == 0) {
+                        is_param = 1;
+                        break;
+                    }
+                }
+                if (!is_param) cscope_add(&g_fnlit_caps[id], sc->names[i]);
+            }
+        }
+        int saved = sc ? sc->count : 0;
+        if (sc) {
+            for (int p = 0; p < n->argc && p < 8; p++) {
+                if (n->field_names[p][0]) cscope_add(sc, n->field_names[p]);
+            }
+        }
+        collect_fnlits_scoped(n->body, sc, depth + 1);
+        if (sc) sc->count = saved;
+        return;
     }
-    collect_fnlits(n->left);
-    collect_fnlits(n->right);
-    collect_fnlits(n->cond);
-    collect_fnlits(n->then);
-    collect_fnlits(n->els);
-    collect_fnlits(n->body);
+    if (n->kind == ND_FN) {
+        CScope fn_sc;
+        cscope_reset(&fn_sc, 1);
+        for (int p = 0; p < n->argc && p < 8; p++) {
+            if (n->field_names[p][0]) cscope_add(&fn_sc, n->field_names[p]);
+        }
+        collect_fnlits_scoped(n->body, &fn_sc, depth + 1);
+        return;
+    }
+    if (n->kind == ND_IMPL) {
+        for (int i = 0; i < n->stmtc; i++) collect_fnlits_scoped(n->stmts[i], sc, depth + 1);
+        return;
+    }
+    if (n->kind == ND_LET || n->kind == ND_VAR) {
+        collect_fnlits_scoped(n->left ? n->left : n->right, sc, depth + 1);
+        if (sc && n->name[0]) cscope_add(sc, n->name);
+        return;
+    }
+    if (n->kind == ND_ASSIGN && n->left && n->left->kind == ND_IDENT) {
+        collect_fnlits_scoped(n->right, sc, depth + 1);
+        if (sc && n->left->name[0]) cscope_add(sc, n->left->name);
+        return;
+    }
+    if (n->kind == ND_BLOCK) {
+        int saved = sc ? sc->count : 0;
+        for (int i = 0; i < n->stmtc; i++) collect_fnlits_scoped(n->stmts[i], sc, depth + 1);
+        if (sc) sc->count = saved;
+        return;
+    }
+    if (n->kind == ND_TRY) {
+        int saved = sc ? sc->count : 0;
+        collect_fnlits_scoped(n->then, sc, depth + 1);
+        if (sc) sc->count = saved;
+        if (sc && n->name[0]) cscope_add(sc, n->name);
+        collect_fnlits_scoped(n->els, sc, depth + 1);
+        if (sc) sc->count = saved;
+        return;
+    }
+    if (n->kind == ND_IF) {
+        collect_fnlits_scoped(n->cond, sc, depth + 1);
+        int saved = sc ? sc->count : 0;
+        collect_fnlits_scoped(n->then, sc, depth + 1);
+        if (sc) sc->count = saved;
+        collect_fnlits_scoped(n->els, sc, depth + 1);
+        if (sc) sc->count = saved;
+        return;
+    }
+    if (n->kind == ND_WHILE) {
+        collect_fnlits_scoped(n->cond, sc, depth + 1);
+        int saved = sc ? sc->count : 0;
+        collect_fnlits_scoped(n->body, sc, depth + 1);
+        if (sc) sc->count = saved;
+        return;
+    }
+    if (n->kind == ND_FOR) {
+        collect_fnlits_scoped(n->left, sc, depth + 1);
+        int saved = sc ? sc->count : 0;
+        if (sc && n->name[0]) cscope_add(sc, n->name);
+        collect_fnlits_scoped(n->body, sc, depth + 1);
+        if (sc) sc->count = saved;
+        return;
+    }
+    collect_fnlits_scoped(n->left, sc, depth + 1);
+    collect_fnlits_scoped(n->right, sc, depth + 1);
+    collect_fnlits_scoped(n->cond, sc, depth + 1);
+    collect_fnlits_scoped(n->then, sc, depth + 1);
+    collect_fnlits_scoped(n->els, sc, depth + 1);
+    collect_fnlits_scoped(n->body, sc, depth + 1);
     if (n->args) {
-        for (int i = 0; i < n->argc && i < 16; i++) collect_fnlits(n->args[i]);
+        for (int i = 0; i < n->argc && i < 16; i++) collect_fnlits_scoped(n->args[i], sc, depth + 1);
     }
     if (n->stmts) {
-        for (int i = 0; i < n->stmtc; i++) collect_fnlits(n->stmts[i]);
+        for (int i = 0; i < n->stmtc; i++) collect_fnlits_scoped(n->stmts[i], sc, depth + 1);
     }
 }
 
@@ -290,8 +376,15 @@ static void emit_call(FILE *out, Node *n) {
     fputc(')', out);
 }
 
+static int g_emit_depth = 0;
+
 static void emit_expr(FILE *out, Node *n) {
     if (!n) { fputs("ys_nil()", out); return; }
+    if (++g_emit_depth > 96) {
+        g_emit_depth--;
+        fputs("ys_nil()", out);
+        return;
+    }
     switch (n->kind) {
         case ND_INT:
             fprintf(out, "ys_int(%lldLL)", (long long)n->ival);
@@ -388,14 +481,27 @@ static void emit_expr(FILE *out, Node *n) {
             break;
         case ND_FN_LIT: {
             int fid = find_fnlit_id(n);
-            if (fid >= 0) fprintf(out, "ys_fn_val(ys_fnlit_%d)", fid);
-            else fputs("ys_nil()", out);
+            if (fid >= 0) {
+                if (g_fnlit_caps[fid].count == 0) {
+                    fprintf(out, "ys_fn_val(ys_fnlit_%d, NULL)", fid);
+                } else {
+                    fprintf(out, "ys_mk_fnlit_%d(", fid);
+                    for (int c = 0; c < g_fnlit_caps[fid].count; c++) {
+                        if (c > 0) fputs(", ", out);
+                        emit_ident(out, g_fnlit_caps[fid].names[c]);
+                    }
+                    fputc(')', out);
+                }
+            } else {
+                fputs("ys_nil()", out);
+            }
             break;
         }
         default:
             fputs("ys_nil()", out);
             break;
     }
+    g_emit_depth--;
 }
 
 static void emit_block(FILE *out, Node *blk, CScope *sc, int ind) {
@@ -493,12 +599,23 @@ static void emit_match_stmt(FILE *out, Node *n, const char *assign_var, int is_r
 
 static void emit_stmt(FILE *out, Node *n, CScope *sc, int ind) {
     if (!n) return;
+    if (++g_emit_depth > 96) {
+        g_emit_depth--;
+        return;
+    }
+    if (n->line > 0 && n->kind != ND_FN && n->kind != ND_STRUCT &&
+        n->kind != ND_ENUM && n->kind != ND_IMPL && n->kind != ND_EXTERN &&
+        n->kind != ND_IMPORT && n->kind != ND_MODULE) {
+        fprintf(out, "#line %d\n", n->line);
+    }
     switch (n->kind) {
         case ND_FN:
         case ND_STRUCT:
         case ND_ENUM:
         case ND_IMPL:
         case ND_EXTERN:
+        case ND_IMPORT:
+        case ND_MODULE:
             break;
         case ND_MATCH:
             emit_match_stmt(out, n, NULL, 0, sc, ind);
@@ -714,6 +831,7 @@ static void emit_stmt(FILE *out, Node *n, CScope *sc, int ind) {
             fputs(";\n", out);
             break;
     }
+    g_emit_depth--;
 }
 
 static const char *C_PREAMBLE =
@@ -731,7 +849,8 @@ static const char *C_PREAMBLE =
     "    YK_NIL = 0, YK_INT, YK_FLOAT, YK_BOOL, YK_STR, YK_ARR, YK_TENSOR, YK_BUF, YK_MAP, YK_STRUCT, YK_FN\n"
     "} YsKind;\n\n"
     "typedef struct YsVal YsVal;\n"
-    "typedef YsVal (*YsFnPtr)(int argc, YsVal *argv);\n"
+    "typedef YsVal (*YsFnPtr)(void *env, int argc, YsVal *argv);\n"
+    "typedef struct { YsFnPtr fn; void *env; } YsClosure;\n"
     "typedef struct { const char *name; YsVal *vals; const char **keys; int count; } YsStruct;\n"
     "typedef struct { YsVal *keys; YsVal *vals; int len; int cap; } YsMap;\n"
     "struct YsVal {\n"
@@ -745,7 +864,7 @@ static const char *C_PREAMBLE =
     "        struct { uint8_t *data; int len; } buf;\n"
     "        YsMap *map;\n"
     "        YsStruct *st;\n"
-    "        YsFnPtr fn;\n"
+    "        YsClosure cls;\n"
     "    };\n"
     "};\n\n"
     "static jmp_buf *g_try_stack[64];\n"
@@ -756,14 +875,14 @@ static const char *C_PREAMBLE =
     "static inline YsVal ys_float(double x) { YsVal v = {0}; v.kind = YK_FLOAT; v.f = x; return v; }\n"
     "static inline YsVal ys_bool(int x) { YsVal v = {0}; v.kind = YK_BOOL; v.i = x ? 1 : 0; return v; }\n"
     "static inline YsVal ys_str(const char *s) { YsVal v = {0}; v.kind = YK_STR; v.s = s ? s : \"\"; return v; }\n"
-    "static inline YsVal ys_fn_val(YsFnPtr fn) { YsVal v = {0}; v.kind = YK_FN; v.fn = fn; return v; }\n"
+    "static inline YsVal ys_fn_val(YsFnPtr fn, void *env) { YsVal v = {0}; v.kind = YK_FN; v.cls.fn = fn; v.cls.env = env; return v; }\n"
     "static YsVal ys_call_val(YsVal f, int argc, ...) {\n"
-    "    if (f.kind != YK_FN || !f.fn) return ys_nil();\n"
+    "    if (f.kind != YK_FN || !f.cls.fn) return ys_nil();\n"
     "    YsVal args[16]; int n = argc < 16 ? argc : 16;\n"
     "    va_list ap; va_start(ap, argc);\n"
     "    for (int i = 0; i < n; i++) args[i] = va_arg(ap, YsVal);\n"
     "    va_end(ap);\n"
-    "    return f.fn(n, args);\n"
+    "    return f.cls.fn(f.cls.env, n, args);\n"
     "}\n"
     "static YsVal ys_dispatch_method(YsVal recv, const char *method, int argc, ...);\n\n"
     "static void ys_throw(YsVal v) {\n"
@@ -771,6 +890,12 @@ static const char *C_PREAMBLE =
     "    if (g_try_top > 0) longjmp(*g_try_stack[g_try_top - 1], 1);\n"
     "    fprintf(stderr, \"uncaught error: %s\\n\", v.kind == YK_STR ? v.s : \"error\");\n"
     "    exit(1);\n"
+    "}\n\n"
+    "static void *ys_xalloc(size_t n) {\n"
+    "    if (!g_arena) ys_throw(ys_str(\"out of memory: arena not initialized\"));\n"
+    "    void *p = megh_arena_alloc(g_arena, n ? n : 1);\n"
+    "    if (!p) ys_throw(ys_str(\"out of memory\"));\n"
+    "    return p;\n"
     "}\n\n"
     "static inline int64_t ys_as_int(YsVal v) {\n"
     "    if (v.kind == YK_INT || v.kind == YK_BOOL) return v.i;\n"
@@ -806,7 +931,7 @@ static const char *C_PREAMBLE =
     "    if (a.kind == YK_FLOAT || b.kind == YK_FLOAT) return ys_float(ys_as_float(a) + ys_as_float(b));\n"
     "    if (a.kind == YK_STR && b.kind == YK_STR) {\n"
     "        size_t la = strlen(a.s), lb = strlen(b.s);\n"
-    "        char *p = (char *)megh_arena_alloc(g_arena, la + lb + 1);\n"
+    "        char *p = (char *)ys_xalloc(la + lb + 1);\n"
     "        memcpy(p, a.s, la); memcpy(p + la, b.s, lb); p[la + lb] = 0;\n"
     "        return ys_str(p);\n"
     "    }\n"
@@ -879,8 +1004,9 @@ static const char *C_PREAMBLE =
     "static YsVal ys_op_and(YsVal a, YsVal b) { return ys_bool(ys_truthy(a) && ys_truthy(b)); }\n"
     "static YsVal ys_op_or(YsVal a, YsVal b) { return ys_bool(ys_truthy(a) || ys_truthy(b)); }\n\n"
     "static YsVal ys_arr_new(int n) {\n"
+    "    if (n < 0) ys_throw(ys_str(\"negative array size\"));\n"
     "    YsVal v = {0}; v.kind = YK_ARR; v.arr.len = n; v.arr.cap = n > 0 ? n : 1;\n"
-    "    v.arr.data = (YsVal *)megh_arena_alloc(g_arena, (size_t)v.arr.cap * sizeof(YsVal));\n"
+    "    v.arr.data = (YsVal *)ys_xalloc((size_t)v.arr.cap * sizeof(YsVal));\n"
     "    return v;\n"
     "}\n"
     "static YsVal ys_arr_of(int n, ...) {\n"
@@ -906,8 +1032,10 @@ static const char *C_PREAMBLE =
     "    return ys_int(0);\n"
     "}\n"
     "static YsVal ys_buf_new(YsVal lv) {\n"
-    "    int n = (int)ys_as_int(lv); YsVal v = {0}; v.kind = YK_BUF; v.buf.len = n;\n"
-    "    if (n > 0) v.buf.data = (uint8_t *)megh_arena_alloc(g_arena, (size_t)n);\n"
+    "    int64_t n64 = ys_as_int(lv);\n"
+    "    if (n64 < 0 || n64 > 67108864) ys_throw(ys_str(\"y.buf.new: invalid size\"));\n"
+    "    int n = (int)n64; YsVal v = {0}; v.kind = YK_BUF; v.buf.len = n;\n"
+    "    if (n > 0) v.buf.data = (uint8_t *)ys_xalloc((size_t)n);\n"
     "    return v;\n"
     "}\n"
     "static YsVal ys_buf_get(YsVal b, YsVal idx) {\n"
@@ -929,16 +1057,16 @@ static const char *C_PREAMBLE =
     "}\n"
     "static YsVal ys_buf_to_str(YsVal b) {\n"
     "    if (b.kind != YK_BUF || b.buf.len <= 0) return ys_str(\"\");\n"
-    "    char *p = (char *)megh_arena_alloc(g_arena, (size_t)b.buf.len + 1);\n"
+    "    char *p = (char *)ys_xalloc((size_t)b.buf.len + 1);\n"
     "    memcpy(p, b.buf.data, (size_t)b.buf.len); p[b.buf.len] = 0;\n"
     "    return ys_str(p);\n"
     "}\n"
     "static YsVal ys_map_new(void) {\n"
     "    YsVal v = {0}; v.kind = YK_MAP;\n"
-    "    v.map = (YsMap *)megh_arena_alloc(g_arena, sizeof(YsMap));\n"
+    "    v.map = (YsMap *)ys_xalloc(sizeof(YsMap));\n"
     "    v.map->cap = 16;\n"
-    "    v.map->keys = (YsVal *)megh_arena_alloc(g_arena, 16 * sizeof(YsVal));\n"
-    "    v.map->vals = (YsVal *)megh_arena_alloc(g_arena, 16 * sizeof(YsVal));\n"
+    "    v.map->keys = (YsVal *)ys_xalloc(16 * sizeof(YsVal));\n"
+    "    v.map->vals = (YsVal *)ys_xalloc(16 * sizeof(YsVal));\n"
     "    return v;\n"
     "}\n"
     "static YsVal ys_map_set(YsVal m, YsVal k, YsVal val) {\n"
@@ -948,8 +1076,8 @@ static const char *C_PREAMBLE =
     "    }\n"
     "    if (m.map->len == m.map->cap) {\n"
     "        int nc = m.map->cap * 2;\n"
-    "        YsVal *nk = (YsVal *)megh_arena_alloc(g_arena, (size_t)nc * sizeof(YsVal));\n"
-    "        YsVal *nv = (YsVal *)megh_arena_alloc(g_arena, (size_t)nc * sizeof(YsVal));\n"
+    "        YsVal *nk = (YsVal *)ys_xalloc((size_t)nc * sizeof(YsVal));\n"
+    "        YsVal *nv = (YsVal *)ys_xalloc((size_t)nc * sizeof(YsVal));\n"
     "        memcpy(nk, m.map->keys, (size_t)m.map->len * sizeof(YsVal));\n"
     "        memcpy(nv, m.map->vals, (size_t)m.map->len * sizeof(YsVal));\n"
     "        m.map->keys = nk; m.map->vals = nv; m.map->cap = nc;\n"
@@ -980,11 +1108,11 @@ static const char *C_PREAMBLE =
     "}\n"
     "static YsVal ys_struct_of(const char *name, int count, ...) {\n"
     "    YsVal v = {0}; v.kind = YK_STRUCT;\n"
-    "    v.st = (YsStruct *)megh_arena_alloc(g_arena, sizeof(YsStruct));\n"
+    "    v.st = (YsStruct *)ys_xalloc(sizeof(YsStruct));\n"
     "    v.st->name = name; v.st->count = count;\n"
     "    if (count > 0) {\n"
-    "        v.st->keys = (const char **)megh_arena_alloc(g_arena, (size_t)count * sizeof(const char *));\n"
-    "        v.st->vals = (YsVal *)megh_arena_alloc(g_arena, (size_t)count * sizeof(YsVal));\n"
+    "        v.st->keys = (const char **)ys_xalloc((size_t)count * sizeof(const char *));\n"
+    "        v.st->vals = (YsVal *)ys_xalloc((size_t)count * sizeof(YsVal));\n"
     "        va_list ap; va_start(ap, count);\n"
     "        for (int i = 0; i < count; i++) {\n"
     "            v.st->keys[i] = va_arg(ap, const char *);\n"
@@ -1017,8 +1145,10 @@ static const char *C_PREAMBLE =
     "}\n"
     "static YsVal ys_println(YsVal v) { ys_print(v); putchar('\\n'); return ys_nil(); }\n\n"
     "static YsVal ys_tensor_new(YsVal lv) {\n"
-    "    int n = (int)ys_as_int(lv); YsVal v = {0}; v.kind = YK_TENSOR; v.ten.len = n;\n"
-    "    if (n > 0) v.ten.data = (float *)megh_arena_alloc(g_arena, (size_t)n * sizeof(float));\n"
+    "    int64_t n64 = ys_as_int(lv);\n"
+    "    if (n64 < 0 || n64 > 16777216) ys_throw(ys_str(\"y.tensor.new: invalid size\"));\n"
+    "    int n = (int)n64; YsVal v = {0}; v.kind = YK_TENSOR; v.ten.len = n;\n"
+    "    if (n > 0) v.ten.data = (float *)ys_xalloc((size_t)n * sizeof(float));\n"
     "    return v;\n"
     "}\n"
     "static YsVal ys_tensor_from_array(YsVal a) {\n"
@@ -1038,30 +1168,36 @@ static const char *C_PREAMBLE =
     "    return ys_nil();\n"
     "}\n"
     "static YsVal ys_tensor_dot(YsVal a, YsVal b) {\n"
+    "    if (a.kind != YK_TENSOR || b.kind != YK_TENSOR) return ys_float(0.0);\n"
     "    double acc = 0.0; int n = a.ten.len < b.ten.len ? a.ten.len : b.ten.len;\n"
     "    for (int i = 0; i < n; i++) acc += (double)a.ten.data[i] * (double)b.ten.data[i];\n"
     "    return ys_float(acc);\n"
     "}\n"
     "static YsVal ys_tensor_add(YsVal a, YsVal b) {\n"
+    "    if (a.kind != YK_TENSOR || b.kind != YK_TENSOR) return ys_nil();\n"
     "    YsVal out = ys_tensor_new(ys_int(a.ten.len));\n"
     "    for (int i = 0; i < a.ten.len && i < b.ten.len; i++) out.ten.data[i] = a.ten.data[i] + b.ten.data[i];\n"
     "    return out;\n"
     "}\n"
     "static YsVal ys_tensor_scale(YsVal a, YsVal s) {\n"
+    "    if (a.kind != YK_TENSOR) return ys_nil();\n"
     "    float sc = (float)ys_as_float(s); YsVal out = ys_tensor_new(ys_int(a.ten.len));\n"
     "    for (int i = 0; i < a.ten.len; i++) out.ten.data[i] = a.ten.data[i] * sc;\n"
     "    return out;\n"
     "}\n"
     "static YsVal ys_tensor_relu(YsVal a) {\n"
+    "    if (a.kind != YK_TENSOR) return ys_nil();\n"
     "    YsVal out = ys_tensor_new(ys_int(a.ten.len));\n"
     "    for (int i = 0; i < a.ten.len; i++) out.ten.data[i] = a.ten.data[i] > 0.0f ? a.ten.data[i] : 0.0f;\n"
     "    return out;\n"
     "}\n"
     "static YsVal ys_tensor_sum(YsVal a) {\n"
+    "    if (a.kind != YK_TENSOR) return ys_float(0.0);\n"
     "    double acc = 0.0; for (int i = 0; i < a.ten.len; i++) acc += (double)a.ten.data[i];\n"
     "    return ys_float(acc);\n"
     "}\n"
     "static YsVal ys_tensor_softmax(YsVal a) {\n"
+    "    if (a.kind != YK_TENSOR) return ys_nil();\n"
     "    YsVal out = ys_tensor_new(ys_int(a.ten.len));\n"
     "    if (a.ten.len == 0) return out;\n"
     "    float mx = a.ten.data[0]; for (int i = 1; i < a.ten.len; i++) if (a.ten.data[i] > mx) mx = a.ten.data[i];\n"
@@ -1071,7 +1207,10 @@ static const char *C_PREAMBLE =
     "    return out;\n"
     "}\n"
     "static YsVal ys_tensor_matmul(YsVal a, YsVal b, YsVal mv, YsVal kv, YsVal nv) {\n"
+    "    if (a.kind != YK_TENSOR || b.kind != YK_TENSOR) return ys_nil();\n"
     "    int64_t m = ys_as_int(mv), k = ys_as_int(kv), n = ys_as_int(nv);\n"
+    "    if (m <= 0 || k <= 0 || n <= 0 || m > 65536 || k > 65536 || n > 65536) ys_throw(ys_str(\"y.tensor.matmul: invalid dims\"));\n"
+    "    if (m * k > a.ten.len || k * n > b.ten.len) ys_throw(ys_str(\"y.tensor.matmul: shape out of bounds\"));\n"
     "    YsVal out = ys_tensor_new(ys_int(m * n));\n"
     "    for (int64_t i = 0; i < m; i++)\n"
     "        for (int64_t p = 0; p < k; p++) {\n"
@@ -1086,7 +1225,7 @@ static const char *C_PREAMBLE =
     "    if (!f) ys_throw(ys_str(\"y.fs.read: cannot open file\"));\n"
     "    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);\n"
     "    if (sz < 0) { fclose(f); ys_throw(ys_str(\"y.fs.read: seek failed\")); }\n"
-    "    char *buf = (char *)megh_arena_alloc(g_arena, (size_t)sz + 1);\n"
+    "    char *buf = (char *)ys_xalloc((size_t)sz + 1);\n"
     "    if (sz > 0) { size_t n = fread(buf, 1, (size_t)sz, f); buf[n] = 0; } else { buf[0] = 0; }\n"
     "    fclose(f);\n"
     "    return ys_str(buf);\n"
@@ -1190,6 +1329,75 @@ void ys_collect_link_flags(Node *prog, char *buf, size_t cap) {
     }
 }
 
+static void resolve_import_path(const char *rel, const char *cur_dir, char *out, size_t cap) {
+    if (!rel || !rel[0]) { out[0] = 0; return; }
+    if (rel[0] == '/' || rel[0] == '\\' || (rel[0] && rel[1] == ':')) {
+        snprintf(out, cap, "%s", rel);
+    } else if (cur_dir && cur_dir[0]) {
+        snprintf(out, cap, "%s/%s", cur_dir, rel);
+    } else {
+        snprintf(out, cap, "%s", rel);
+    }
+}
+
+typedef struct {
+    Node *stmts[2048];
+    int   count;
+    char  imported[64][512];
+    int   imp_count;
+    char *srcs[64];
+    int   src_count;
+} CFlatProg;
+
+static void flatten_imports(Node *prog, const char *cur_dir, CFlatProg *fp, int depth) {
+    if (!prog || depth > 16) return;
+    for (int i = 0; i < prog->stmtc && fp->count < 2048; i++) {
+        Node *st = prog->stmts[i];
+        if (!st) continue;
+        if (st->kind == ND_IMPORT && st->sval && st->sval[0]) {
+            char resolved[512];
+            resolve_import_path(st->sval, cur_dir, resolved, sizeof(resolved));
+            int seen = 0;
+            for (int k = 0; k < fp->imp_count; k++) {
+                if (strcmp(fp->imported[k], resolved) == 0) { seen = 1; break; }
+            }
+            if (seen || fp->imp_count >= 64 || fp->src_count >= 64) continue;
+            FILE *f = fopen(resolved, "rb");
+            if (!f) continue;
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (sz <= 0 || sz > 1048576) { fclose(f); continue; }
+            char *buf = (char *)malloc((size_t)sz + 1);
+            if (!buf) { fclose(f); continue; }
+            size_t nr = fread(buf, 1, (size_t)sz, f);
+            fclose(f);
+            buf[nr] = 0;
+            snprintf(fp->imported[fp->imp_count++], 512, "%s", resolved);
+            fp->srcs[fp->src_count++] = buf;
+
+            char next_dir[512] = {0};
+            snprintf(next_dir, sizeof(next_dir), "%s", resolved);
+            int last = -1;
+            for (int c = 0; next_dir[c]; c++) {
+                if (next_dir[c] == '/' || next_dir[c] == '\\') last = c;
+            }
+            if (last >= 0) next_dir[last] = 0;
+            else next_dir[0] = 0;
+
+            Lexer il;
+            lex_init(&il, buf, (int)nr);
+            int err0 = ys_parse_error_count();
+            Node *iprog = parse_program(&il);
+            if (iprog && ys_parse_error_count() == err0) {
+                flatten_imports(iprog, next_dir, fp, depth + 1);
+            }
+        } else {
+            fp->stmts[fp->count++] = st;
+        }
+    }
+}
+
 int ys_emit_c(Node *prog, const char *outfile) {
     FILE *out = (outfile && strcmp(outfile, "-") == 0) ? stdout : fopen(outfile, "w");
     if (!out) {
@@ -1197,9 +1405,23 @@ int ys_emit_c(Node *prog, const char *outfile) {
         return 1;
     }
 
+    extern char g_src_dir[512];
+    CFlatProg *fp = (CFlatProg *)calloc(1, sizeof(CFlatProg));
+    if (!fp) {
+        if (out != stdout) fclose(out);
+        return 1;
+    }
+    flatten_imports(prog, g_src_dir, fp, 0);
+
+    Node flat_node = *prog;
+    flat_node.stmts = fp->stmts;
+    flat_node.stmtc = fp->count;
+    prog = &flat_node;
+
     g_enum_count = 0;
     g_impl_count = 0;
     g_fnlit_count = 0;
+    g_emit_depth = 0;
     cscope_reset(&g_top_fns, 0);
     for (int i = 0; i < prog->stmtc; i++) {
         Node *st = prog->stmts[i];
@@ -1225,7 +1447,11 @@ int ys_emit_c(Node *prog, const char *outfile) {
             }
         }
     }
-    collect_fnlits(prog);
+    CScope root_sc;
+    cscope_reset(&root_sc, 0);
+    for (int i = 0; i < prog->stmtc; i++) {
+        collect_fnlits_scoped(prog->stmts[i], &root_sc, 0);
+    }
 
     fputs(C_PREAMBLE, out);
 
@@ -1316,7 +1542,34 @@ int ys_emit_c(Node *prog, const char *outfile) {
         fputs(");\n", out);
     }
     for (int i = 0; i < g_fnlit_count; i++) {
-        fprintf(out, "static YsVal ys_fnlit_%d(int _argc, YsVal *_argv);\n", i);
+        if (g_fnlit_caps[i].count > 0) {
+            fprintf(out, "typedef struct {\n");
+            for (int c = 0; c < g_fnlit_caps[i].count; c++) {
+                fputs("    YsVal ", out);
+                emit_ident(out, g_fnlit_caps[i].names[c]);
+                fputs(";\n", out);
+            }
+            fprintf(out, "} YsEnv_%d;\n", i);
+        }
+        fprintf(out, "static YsVal ys_fnlit_%d(void *_env, int _argc, YsVal *_argv);\n", i);
+        if (g_fnlit_caps[i].count > 0) {
+            fprintf(out, "static YsVal ys_mk_fnlit_%d(", i);
+            for (int c = 0; c < g_fnlit_caps[i].count; c++) {
+                if (c > 0) fputs(", ", out);
+                fputs("YsVal ", out);
+                emit_ident(out, g_fnlit_caps[i].names[c]);
+            }
+            fputs(") {\n", out);
+            fprintf(out, "    YsEnv_%d *_e = (YsEnv_%d *)ys_xalloc(sizeof(YsEnv_%d));\n", i, i, i);
+            for (int c = 0; c < g_fnlit_caps[i].count; c++) {
+                fputs("    _e->", out);
+                emit_ident(out, g_fnlit_caps[i].names[c]);
+                fputs(" = ", out);
+                emit_ident(out, g_fnlit_caps[i].names[c]);
+                fputs(";\n", out);
+            }
+            fprintf(out, "    return ys_fn_val(ys_fnlit_%d, _e);\n}\n", i);
+        }
     }
     fputc('\n', out);
 
@@ -1363,8 +1616,21 @@ int ys_emit_c(Node *prog, const char *outfile) {
         Node *fn = g_fnlits[i];
         CScope sc;
         cscope_reset(&sc, 1);
-        fprintf(out, "static YsVal ys_fnlit_%d(int _argc, YsVal *_argv) {\n", i);
+        fprintf(out, "static YsVal ys_fnlit_%d(void *_env, int _argc, YsVal *_argv) {\n", i);
         fputs("    int _saved_try = g_try_top;\n", out);
+        if (g_fnlit_caps[i].count > 0) {
+            fprintf(out, "    YsEnv_%d *_e = (YsEnv_%d *)_env;\n", i, i);
+            for (int c = 0; c < g_fnlit_caps[i].count; c++) {
+                fputs("    YsVal ", out);
+                emit_ident(out, g_fnlit_caps[i].names[c]);
+                fputs(" = _e ? _e->", out);
+                emit_ident(out, g_fnlit_caps[i].names[c]);
+                fputs(" : ys_nil();\n", out);
+                cscope_add(&sc, g_fnlit_caps[i].names[c]);
+            }
+        } else {
+            fputs("    (void)_env;\n", out);
+        }
         for (int a = 0; a < fn->argc; a++) {
             fputs("    YsVal ", out);
             emit_ident(out, fn->field_names[a]);
@@ -1400,6 +1666,7 @@ int ys_emit_c(Node *prog, const char *outfile) {
     /* C entry point */
     fputs("int main(void) {\n", out);
     fputs("    g_arena = megh_arena_create(1024 * 1024);\n", out);
+    fputs("    if (!g_arena) { fprintf(stderr, \"ys: out of memory\\n\"); return 1; }\n", out);
     CScope top;
     cscope_reset(&top, 0);
     for (int i = 0; i < prog->stmtc; i++) {
@@ -1410,6 +1677,9 @@ int ys_emit_c(Node *prog, const char *outfile) {
     }
     fputs("    megh_arena_destroy(g_arena);\n", out);
     fputs("    return 0;\n}\n", out);
+
+    for (int s = 0; s < fp->src_count; s++) free(fp->srcs[s]);
+    free(fp);
 
     if (out != stdout) fclose(out);
     return 0;

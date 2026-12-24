@@ -68,7 +68,17 @@ printf 'No issues found.\n' >"$TMP/ok.out"
 check check_clean_file   check 0 "$TMP/ok.out" $YS check "$TMP/ok.y"
 
 # --- C11 + megh.h backend (`ys -c --backend c`)
+cat >"$TMP/c_mod.y" <<'EOF'
+fn mod_mul(a, b) {
+    return a * b
+}
+EOF
 cat >"$TMP/c_prog.y" <<'EOF'
+import "c_mod.y"
+y.println(mod_mul(6, 7))
+let base_cap = 100
+let add_cap = fn(x) { return base_cap + x }
+y.println(add_cap(23))
 struct Point { x, y }
 fn fib(n) {
     if n <= 1 { return n }
@@ -143,7 +153,7 @@ y.println(y.fs.exists(fpath))
 y.println(y.fs.read(fpath))
 y.println(y.fs.delete(fpath))
 EOF
-printf '55\n7.0\n50.0\n35\nMegh\n42\ntrue\ndivision by zero\nboom\n1.0\n10\n1\n20\n8\n10\ntrue\nhello-fs\ntrue\n' >"$TMP/c_prog.out"
+printf '42\n123\n55\n7.0\n50.0\n35\nMegh\n42\ntrue\ndivision by zero\nboom\n1.0\n10\n1\n20\n8\n10\ntrue\nhello-fs\ntrue\n' >"$TMP/c_prog.out"
 if $YS -c --backend c "$TMP/c_prog.y" -o "$TMP/c_prog_bin" >"$TMP/cerr" 2>&1; then
     check c11_megh_backend c11 0 "$TMP/c_prog.out" "$TMP/c_prog_bin"
 else
