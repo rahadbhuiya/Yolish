@@ -1,2 +1,8 @@
+#include "compiler_net_linux_tcp.c"
+#include "compiler_net_linux_udp.c"
+#include "compiler_net_macos.c"
 #include "compiler_net_emit.c"
 #include "compiler_net_http.c"
+#include "compiler_net_db_call.c"
+#include "compiler_net_tls_call.c"
+#include "compiler_net_call.c"

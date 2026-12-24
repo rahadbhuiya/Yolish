@@ -12,7 +12,10 @@ SAN       = -fsanitize=address,undefined -fno-omit-frame-pointer -g
 
 SRCS      = src/core/lexer.c src/core/parser.c src/core/formatter.c src/core/checker.c \
             src/interp/eval.c src/interp/eval_builtins.c src/interp/builtins_json.c \
-            src/interp/builtins_tensor.c src/interp/eval_http.c src/interp/eval_chan.c \
+            src/interp/builtins_tensor.c src/interp/builtins_math_str.c \
+            src/interp/builtins_sys.c src/interp/builtins_net.c \
+            src/interp/builtins_collections.c \
+            src/interp/eval_http.c src/interp/eval_chan.c \
             src/interp/net_runtime.c \
             src/codegen/compiler.c src/codegen/c_emit.c \
             src/codegen/elf_out.c src/codegen/pe_out.c src/codegen/macho_out.c \

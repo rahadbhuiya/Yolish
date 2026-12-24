@@ -51,6 +51,10 @@ Val call_builtin(const char *name, Node **args, int argc, Env *env);
 Val eval_http_builtin(const char *name, Node **args, int argc, Env *env);
 Val ys_tensor_buf_builtin(const char *name, Node **args, int argc, Env *env, int *handled);
 Val ys_json_builtin(const char *name, Node **args, int argc, Env *env, int *handled);
+Val ys_math_str_builtin(const char *name, Node **args, int argc, Env *env, int *handled);
+Val ys_sys_builtin(const char *name, Node **args, int argc, Env *env, int *handled);
+Val ys_net_builtin(const char *name, Node **args, int argc, Env *env, int *handled);
+Val ys_collections_builtin(const char *name, Node **args, int argc, Env *env, int *handled);
 void ys_sqlite_query_row_cb(void *user_data, int ncol, char **vals, char **colnames);
 
 typedef struct {

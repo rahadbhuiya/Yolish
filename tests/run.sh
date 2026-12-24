@@ -186,5 +186,52 @@ else
     fail=$((fail+1))
 fi
 
+# --- direct x86-64 native compiler (`ys -c`) on Linux
+if [ "$(uname -s)" = "Linux" ]; then
+    cat >"$TMP/native_x64.y" <<'EOF'
+fn fib(n) {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+var s = 0
+var i = 1
+while i <= 5 {
+    s = s + i
+    i = i + 1
+}
+y.println(fib(10))
+y.println(s)
+EOF
+    printf '55\n15\n' >"$TMP/native_x64.out"
+    if $YS -c "$TMP/native_x64.y" -o "$TMP/native_x64_bin" >"$TMP/nerr" 2>&1; then
+        check native_x64_backend native 0 "$TMP/native_x64.out" "$TMP/native_x64_bin"
+    else
+        echo "FAIL  native_x64_backend [compile]: failed"; cat "$TMP/nerr" | head -8 | sed 's/^/      /'
+        fail=$((fail+1))
+    fi
+fi
+
+# --- `ys test` runner and `ys fmt` formatter
+cat >"$TMP/runner_test.y" <<'EOF'
+fn test_math() {
+    assert_eq(2 + 3, 5)
+}
+EOF
+if $YS test "$TMP/runner_test.y" >/dev/null 2>&1; then
+    pass=$((pass+1))
+else
+    echo "FAIL  ys_test_runner [test]: failed"
+    fail=$((fail+1))
+fi
+
+printf 'fn main(){y.println(7)}\n' >"$TMP/fmt_test.y"
+printf '7\n' >"$TMP/fmt_test.out"
+if $YS fmt "$TMP/fmt_test.y" >/dev/null 2>&1; then
+    check ys_fmt_run interp 0 "$TMP/fmt_test.out" $YS "$TMP/fmt_test.y"
+else
+    echo "FAIL  ys_fmt [fmt]: failed"
+    fail=$((fail+1))
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
