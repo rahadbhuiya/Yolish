@@ -152,8 +152,18 @@ y.fs.append(fpath, "-fs")
 y.println(y.fs.exists(fpath))
 y.println(y.fs.read(fpath))
 y.println(y.fs.delete(fpath))
+
+y.println(y.str(99))
+y.println(y.int("123") + 1)
+y.println(y.math.sqrt(16.0))
+y.println(y.string.contains("yolish-c11", "c11"))
+y.println(y.string.trim("  ok  "))
+let j = y.json.parse("{\"user\":{\"name\":\"rahad\",\"score\":42}}")
+y.println(j.user.name)
+y.println(j.user.score)
+y.println(y.json.stringify([1, "two", true]))
 EOF
-printf '42\n123\n55\n7.0\n50.0\n35\nMegh\n42\ntrue\ndivision by zero\nboom\n1.0\n10\n1\n20\n8\n10\ntrue\nhello-fs\ntrue\n' >"$TMP/c_prog.out"
+printf '42\n123\n55\n7.0\n50.0\n35\nMegh\n42\ntrue\ndivision by zero\nboom\n1.0\n10\n1\n20\n8\n10\ntrue\nhello-fs\ntrue\n99\n124\n4.0\ntrue\nok\nrahad\n42\n[1, "two", true]\n' >"$TMP/c_prog.out"
 if $YS -c --backend c "$TMP/c_prog.y" -o "$TMP/c_prog_bin" >"$TMP/cerr" 2>&1; then
     check c11_megh_backend c11 0 "$TMP/c_prog.out" "$TMP/c_prog_bin"
 else
