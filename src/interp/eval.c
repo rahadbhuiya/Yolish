@@ -160,6 +160,7 @@ static void gc_mark_val(Val *v){
     switch(v->type){
         case YS_STR:
         case YS_ERR:
+        case YS_ENUM:
             if(v->sval) gc_mark_str(v->sval);
             break;
         case YS_ARR:
@@ -487,8 +488,8 @@ void ys_print_val(Val v){
         puts(b);
     } else if(v.type==YS_BOOL){
         puts(v.bval?"true":"false");
-    } else if(v.type==YS_STR){
-        puts(v.sval);
+    } else if(v.type==YS_STR || v.type==YS_ENUM){
+        puts(v.sval?v.sval:"");
     } else if(v.type==YS_ARR){
         puts("[");
         for(int i=0;i<v.arr_len;i++){
@@ -1060,7 +1061,7 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
             Node *v=n->stmts[i];
             char qname[128];
             snprintf(qname,sizeof(qname),"%s.%s",n->name,v->name);
-            Val ev=make_nil(); ev.type=YS_INT; ev.ival=(int64_t)i;
+            Val ev=make_nil(); ev.type=YS_ENUM;
             /* qname doubles as both the env key and the display string */
             ev.slen=(int)strlen(qname);
             ev.sval=gc_strdup(qname);
@@ -1309,6 +1310,7 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
                 else if(subject.type==YS_FLOAT && pv.type==YS_FLOAT) matched=(subject.fval==pv.fval);
                 else if(subject.type==YS_BOOL  && pv.type==YS_BOOL)  matched=(subject.bval==pv.bval);
                 else if(subject.type==YS_STR   && pv.type==YS_STR)   matched=(strcmp_u(subject.sval,pv.sval)==0);
+                else if(subject.type==YS_ENUM  && pv.type==YS_ENUM)  matched=(strcmp_u(subject.sval,pv.sval)==0);
                 else if(subject.type==YS_INT   && pv.type==YS_FLOAT) matched=((double)subject.ival==pv.fval);
                 else matched=0;
             }

@@ -908,9 +908,8 @@ static void compile_node_inner(Node *n){
             Node *v=n->stmts[i];
             char qname[128];
             snprintf(qname,sizeof(qname),"%s.%s",n->name,v->name);
-            Val ev=bc_int((int64_t)i);
-            Val qs=bc_str(qname,(int)strlen(qname));
-            ev.sval=qs.sval; ev.slen=qs.slen;
+            Val ev=bc_str(qname,(int)strlen(qname));
+            ev.type=YS_ENUM;
             emit_const(ev,line);
             emit_declare(qname,line);
         }
