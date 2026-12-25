@@ -1011,7 +1011,9 @@ static void compile_tail(Node *n){
 }
 
 static void compile_stmt_list(Node **stmts, int count){
+    if(!stmts) return;
     for(int i=0;i<count;i++){
+        if(!stmts[i]) continue;
         compile_node(stmts[i]);
        
         switch(stmts[i]->kind){

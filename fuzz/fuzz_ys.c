@@ -27,7 +27,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         chunk_init(&chunk);
         (void)bcompile_program(prog, &chunk);
         for (int i = 0; i < chunk.kcount; i++) {
-            if ((chunk.constants[i].type == YS_STR || chunk.constants[i].type == YS_ERR) &&
+            if ((chunk.constants[i].type == YS_STR || chunk.constants[i].type == YS_ERR ||
+                 chunk.constants[i].type == YS_ENUM) &&
                 chunk.constants[i].sval) {
                 free(chunk.constants[i].sval);
             }
