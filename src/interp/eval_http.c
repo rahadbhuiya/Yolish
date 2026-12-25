@@ -83,11 +83,11 @@ Val eval_http_builtin(const char *name, Node **args, int argc, Env *env){
         if(v.type==YS_MAP){
             HJ_CHR('{');
             int first=1;
-            for(int i=0;i<v.map_cap;i++){
-                if(ys_map_slot_empty(&v.map_keys[i])||ys_map_slot_tomb(&v.map_keys[i])) continue;
+            for(int i=0;i<v.map_obj->cap;i++){
+                if(ys_map_slot_empty(&v.map_obj->keys[i])||ys_map_slot_tomb(&v.map_obj->keys[i])) continue;
                 if(!first){ HJ_CHR(','); HJ_CHR(' '); }
                 first=0;
-                Val mk=v.map_keys[i]; Val mv=v.map_vals[i];
+                Val mk=v.map_obj->keys[i]; Val mv=v.map_obj->vals[i];
                 if(mk.type==YS_STR){ HJ_CHR('"'); HJ_STR(mk.sval); HJ_CHR('"'); }
                 else { char tmp[24]; int_to_str(mk.ival,tmp); HJ_CHR('"'); HJ_STR(tmp); HJ_CHR('"'); }
                 HJ_CHR(':'); HJ_CHR(' ');
@@ -100,10 +100,10 @@ Val eval_http_builtin(const char *name, Node **args, int argc, Env *env){
             HJ_CHR('}');
         } else if(v.type==YS_STRUCT){
             HJ_CHR('{');
-            for(int i=0;i<v.field_count;i++){
+            for(int i=0;i<v.st_obj->field_count;i++){
                 if(i>0){ HJ_CHR(','); HJ_CHR(' '); }
-                HJ_CHR('"'); HJ_STR(v.field_names[i]); HJ_CHR('"'); HJ_CHR(':'); HJ_CHR(' ');
-                Val fv=v.field_vals[i];
+                HJ_CHR('"'); HJ_STR(v.st_obj->field_names[i]); HJ_CHR('"'); HJ_CHR(':'); HJ_CHR(' ');
+                Val fv=v.st_obj->field_vals[i];
                 if(fv.type==YS_STR){ HJ_CHR('"'); HJ_STR(fv.sval); HJ_CHR('"'); }
                 else if(fv.type==YS_INT){ char tmp[24]; int_to_str(fv.ival,tmp); HJ_STR(tmp); }
                 else if(fv.type==YS_FLOAT){ char tmp[32]; snprintf(tmp,sizeof(tmp),"%g",fv.fval); HJ_STR(tmp); }

@@ -779,21 +779,21 @@ int ys_map_slot_tomb(Val *k){  return k->type==YS_NIL && k->ival==1; }
 
 void ys_map_init(Val *m, int cap){
     if(cap<8) cap=8;
-    m->type=YS_MAP;
-    m->map_keys=gc_alloc(cap);
-    m->map_vals=gc_alloc(cap);
-    m->map_len=0;
-    m->map_cap=cap;
+    *m = make_map_val();
+    m->map_obj->keys=gc_alloc(cap);
+    m->map_obj->vals=gc_alloc(cap);
+    m->map_obj->len=0;
+    m->map_obj->cap=cap;
 }
 
 static int ys_map_find_slot(Val *m, Val *k, int *found){
     uint64_t h=ys_map_hash(k);
-    int cap=m->map_cap;
+    int cap=m->map_obj->cap;
     int idx=(int)(h & (uint64_t)(cap-1));
     int first_free=-1;
     for(int probe=0; probe<cap; probe++){
         int i=(idx+probe)&(cap-1);
-        Val *slotkey=&m->map_keys[i];
+        Val *slotkey=&m->map_obj->keys[i];
         if(ys_map_slot_empty(slotkey)){ *found=0; return (first_free>=0)?first_free:i; }
         if(ys_map_slot_tomb(slotkey)){ if(first_free<0) first_free=i; continue; }
         if(ys_map_keys_equal(slotkey,k)){ *found=1; return i; }
@@ -803,57 +803,57 @@ static int ys_map_find_slot(Val *m, Val *k, int *found){
 }
 
 static void ys_map_grow(Val *m){
-    int old_cap=m->map_cap;
-    Val *old_keys=m->map_keys;
-    Val *old_vals=m->map_vals;
+    int old_cap=m->map_obj->cap;
+    Val *old_keys=m->map_obj->keys;
+    Val *old_vals=m->map_obj->vals;
     Val new_m; ys_map_init(&new_m, old_cap*2);
     for(int i=0;i<old_cap;i++){
         if(!ys_map_slot_empty(&old_keys[i]) && !ys_map_slot_tomb(&old_keys[i])){
             int found=0;
             int slot=ys_map_find_slot(&new_m,&old_keys[i],&found);
-            new_m.map_keys[slot]=old_keys[i];
-            new_m.map_vals[slot]=old_vals[i];
-            new_m.map_len++;
+            new_m.map_obj->keys[slot]=old_keys[i];
+            new_m.map_obj->vals[slot]=old_vals[i];
+            new_m.map_obj->len++;
         }
     }
-    m->map_keys=new_m.map_keys;
-    m->map_vals=new_m.map_vals;
-    m->map_cap=new_m.map_cap;
+    m->map_obj->keys=new_m.map_obj->keys;
+    m->map_obj->vals=new_m.map_obj->vals;
+    m->map_obj->cap=new_m.map_obj->cap;
 }
 
 /* Mutates m in place — see the DESIGN NOTE above. Grows past 70% load. */
 void ys_map_set(Val *m, Val k, Val v){
-    if(m->type!=YS_MAP || !m->map_keys) ys_map_init(m,8);
-    if((m->map_len+1)*10 >= m->map_cap*7) ys_map_grow(m);
+    if(m->type!=YS_MAP || !m->map_obj->keys) ys_map_init(m,8);
+    if((m->map_obj->len+1)*10 >= m->map_obj->cap*7) ys_map_grow(m);
     int found=0;
     int slot=ys_map_find_slot(m,&k,&found);
-    m->map_keys[slot]=k;
-    m->map_vals[slot]=v;
-    if(!found) m->map_len++;
+    m->map_obj->keys[slot]=k;
+    m->map_obj->vals[slot]=v;
+    if(!found) m->map_obj->len++;
 }
 Val *ys_map_get(Val *m, Val k){
-    if(m->type!=YS_MAP || !m->map_keys) return NULL;
+    if(m->type!=YS_MAP || !m->map_obj->keys) return NULL;
     int found=0;
     int slot=ys_map_find_slot(m,&k,&found);
-    return found?&m->map_vals[slot]:NULL;
+    return found?&m->map_obj->vals[slot]:NULL;
 }
 int ys_map_delete(Val *m, Val k){
-    if(m->type!=YS_MAP || !m->map_keys) return 0;
+    if(m->type!=YS_MAP || !m->map_obj->keys) return 0;
     int found=0;
     int slot=ys_map_find_slot(m,&k,&found);
     if(!found) return 0;
-    m->map_keys[slot]=make_nil(); m->map_keys[slot].ival=1; /* tombstone */
-    m->map_vals[slot]=make_nil();
-    m->map_len--;
+    m->map_obj->keys[slot]=make_nil(); m->map_obj->keys[slot].ival=1; /* tombstone */
+    m->map_obj->vals[slot]=make_nil();
+    m->map_obj->len--;
     return 1;
 }
 int ys_map_key_ok(Val *k){ return k->type==YS_STR||k->type==YS_INT||k->type==YS_BOOL; }
 
 int ys_map_count_live(Val *m){
-    if(m->type!=YS_MAP || !m->map_keys) return 0;
+    if(m->type!=YS_MAP || !m->map_obj->keys) return 0;
     int n2=0;
-    for(int i=0;i<m->map_cap;i++)
-        if(!ys_map_slot_empty(&m->map_keys[i]) && !ys_map_slot_tomb(&m->map_keys[i])) n2++;
+    for(int i=0;i<m->map_obj->cap;i++)
+        if(!ys_map_slot_empty(&m->map_obj->keys[i]) && !ys_map_slot_tomb(&m->map_obj->keys[i])) n2++;
     return n2;
 }
 

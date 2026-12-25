@@ -200,9 +200,9 @@ static void ys_chan_close_raw(int64_t id) {
 }
 
 static int64_t ys_chan_get_id(Val ch) {
-    if (ch.type == YS_STRUCT && strcmp_u(ch.struct_name, "Chan") == 0 &&
-        ch.field_count > 0) {
-        return ch.field_vals[0].ival;
+    if (ch.type == YS_STRUCT && strcmp_u(ch.st_obj->name, "Chan") == 0 &&
+        ch.st_obj->field_count > 0) {
+        return ch.st_obj->field_vals[0].ival;
     }
     if (ch.type == YS_INT) return ch.ival;
     return -1;
@@ -217,14 +217,9 @@ Val ys_chan_builtin(const char *name, Node **args, int argc, Env *env) {
         }
         int64_t id = ys_chan_create_raw(cap);
         if (id < 0) return make_nil();
-        Val ch = make_nil();
-        ch.type = YS_STRUCT;
-        snprintf(ch.struct_name, sizeof(ch.struct_name), "Chan");
-        ch.field_vals = alloc_fld(1);
-        ch.field_names = alloc_nm(1);
-        ch.field_count = 1;
-        snprintf(ch.field_names[0], 32, "id");
-        ch.field_vals[0] = make_int(id);
+        Val ch = make_struct_val("Chan", 1);
+        snprintf(ch.st_obj->field_names[0], 32, "id");
+        ch.st_obj->field_vals[0] = make_int(id);
         return ch;
     }
     if (strcmp_u(name, "chan.send") == 0 || strcmp_u(name, "y.chan.send") == 0) {

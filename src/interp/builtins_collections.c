@@ -227,14 +227,12 @@ Val ys_collections_builtin(const char *name, Node **args, int argc, Env *env, in
         result.arr_len=len;
         static char pair_names[2][32]={"first","second"};
         for(int i=0;i<len;i++){
-            Val pair; memset(&pair,0,sizeof(Val));
-            pair.type=YS_STRUCT;
-            strcpy(pair.struct_name,"Pair");
-            pair.field_count=2;
-            pair.field_names=pair_names;
-            pair.field_vals=alloc_arr(2);
-            memcpy(&pair.field_vals[0],&a1.arr_data[i],sizeof(Val));
-            memcpy(&pair.field_vals[1],&a2.arr_data[i],sizeof(Val));
+            Val pair = make_struct_val("Pair", 0);
+            pair.st_obj->field_count=2;
+            pair.st_obj->field_names=pair_names;
+            pair.st_obj->field_vals=alloc_arr(2);
+            memcpy(&pair.st_obj->field_vals[0],&a1.arr_data[i],sizeof(Val));
+            memcpy(&pair.st_obj->field_vals[1],&a2.arr_data[i],sizeof(Val));
             result.arr_data[i]=pair;
         }
         return result;
@@ -468,9 +466,9 @@ Val ys_collections_builtin(const char *name, Node **args, int argc, Env *env, in
         result.arr_len=0;
         int want_keys=(strcmp_u(name,"y.map.keys")==0);
         if(m.type==YS_MAP){
-            for(int i=0;i<m.map_cap;i++){
-                if(!ys_map_slot_empty(&m.map_keys[i]) && !ys_map_slot_tomb(&m.map_keys[i])){
-                    result.arr_data[result.arr_len++]=want_keys?m.map_keys[i]:m.map_vals[i];
+            for(int i=0;i<m.map_obj->cap;i++){
+                if(!ys_map_slot_empty(&m.map_obj->keys[i]) && !ys_map_slot_tomb(&m.map_obj->keys[i])){
+                    result.arr_data[result.arr_len++]=want_keys?m.map_obj->keys[i]:m.map_obj->vals[i];
                 }
             }
         }

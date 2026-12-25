@@ -252,5 +252,39 @@ EOF
 printf 'blocked\n' >"$TMP/spawn_inj.out"
 check spawn_no_shell_inject interp 0 "$TMP/spawn_inj.out" $YS "$TMP/spawn_inj.y"
 
+# --- ys.toml project workflow (`ys init` / `ys build` / `ys run`)
+YS_ABS=$(cd "$(dirname "$YS")" && pwd)/$(basename "$YS")
+mkdir -p "$TMP/proj"
+(
+    cd "$TMP/proj" &&
+    "$YS_ABS" init demo_app >/dev/null 2>&1 &&
+    "$YS_ABS" run >"$TMP/proj_run.out" 2>"$TMP/proj_err" &&
+    "$YS_ABS" build >"$TMP/proj_bld.out" 2>>"$TMP/proj_err" &&
+    ./demo_app >"$TMP/proj_bin.out" 2>>"$TMP/proj_err"
+)
+if [ -f "$TMP/proj/ys.toml" ] && grep -q "Hello from demo_app!" "$TMP/proj_run.out" && grep -q "Hello from demo_app!" "$TMP/proj_bin.out"; then
+    pass=$((pass+1))
+else
+    echo "FAIL  ys_toml_project [init/run/build]: failed"
+    cat "$TMP/proj_err" | head -5 | sed 's/^/      /'
+    fail=$((fail+1))
+fi
+
+# --- C11 backend networking (`y.net.listen` / `connect` / `send` / `recv` / `close`)
+cat >"$TMP/c_net.y" <<'EOF'
+let s = y.net.listen("127.0.0.1", 0)
+y.println(s > 0)
+y.net.close(s)
+let bad = y.http.get("https://invalid.local")
+y.println(bad.status)
+EOF
+printf 'true\n0\n' >"$TMP/c_net.out"
+if $YS -c --backend c "$TMP/c_net.y" -o "$TMP/c_net_bin" >"$TMP/cnerr" 2>&1; then
+    check c11_net_backend c11 0 "$TMP/c_net.out" "$TMP/c_net_bin"
+else
+    echo "FAIL  c11_net_backend [compile]: failed"; cat "$TMP/cnerr" | head -8 | sed 's/^/      /'
+    fail=$((fail+1))
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

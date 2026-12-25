@@ -86,20 +86,20 @@ static void ys_json_write_val(YsStrBuf *sb, Val v, int depth) {
         ys_sb_chr(sb, ']');
     } else if (v.type == YS_STRUCT) {
         ys_sb_chr(sb, '{');
-        for (int i = 0; i < v.field_count; i++) {
+        for (int i = 0; i < v.st_obj->field_count; i++) {
             if (i > 0) ys_sb_str(sb, ", ");
-            json_write_escaped(sb, v.field_names[i]);
+            json_write_escaped(sb, v.st_obj->field_names[i]);
             ys_sb_str(sb, ": ");
-            ys_json_write_val(sb, v.field_vals[i], depth + 1);
+            ys_json_write_val(sb, v.st_obj->field_vals[i], depth + 1);
         }
         ys_sb_chr(sb, '}');
     } else if (v.type == YS_MAP) {
         ys_sb_chr(sb, '{');
-        for (int i = 0; i < v.map_len; i++) {
+        for (int i = 0; i < v.map_obj->len; i++) {
             if (i > 0) ys_sb_str(sb, ", ");
-            json_write_escaped(sb, v.map_keys[i].type == YS_STR ? v.map_keys[i].sval : "");
+            json_write_escaped(sb, v.map_obj->keys[i].type == YS_STR ? v.map_obj->keys[i].sval : "");
             ys_sb_str(sb, ": ");
-            ys_json_write_val(sb, v.map_vals[i], depth + 1);
+            ys_json_write_val(sb, v.map_obj->vals[i], depth + 1);
         }
         ys_sb_chr(sb, '}');
     } else {
@@ -139,19 +139,14 @@ static Val megh_json_to_ys(const MeghJsonVal *v, int depth) {
         case MEGH_JSON_OBJECT: {
             size_t n = megh_vec_len(v->as.obj);
             int fc = (int)n;
-            Val r = make_nil();
-            r.type = YS_STRUCT;
-            r.struct_name[0] = 0;
-            r.field_count = fc;
+            Val r = make_struct_val("", fc);
             if (fc > 0) {
-                r.field_vals = alloc_fld(fc);
-                r.field_names = alloc_nm(fc);
                 for (int i = 0; i < fc; i++) {
                     MeghStr8 k = v->as.obj[i].key;
                     size_t kl = k.len < 31 ? k.len : 31;
-                    if (k.data && kl > 0) memcpy(r.field_names[i], k.data, kl);
-                    r.field_names[i][kl] = 0;
-                    r.field_vals[i] = megh_json_to_ys(v->as.obj[i].val, depth + 1);
+                    if (k.data && kl > 0) memcpy(r.st_obj->field_names[i], k.data, kl);
+                    r.st_obj->field_names[i][kl] = 0;
+                    r.st_obj->field_vals[i] = megh_json_to_ys(v->as.obj[i].val, depth + 1);
                 }
             }
             return r;

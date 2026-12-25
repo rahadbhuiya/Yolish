@@ -157,17 +157,44 @@ static void gc_mark_str(char *s){
 /* Mark a single Val and everything it references */
 static void gc_mark_val(Val *v){
     if(!v) return;
-    if(v->sval)       gc_mark_str(v->sval);  
-    if(v->arr_data)   gc_mark_ptr(v->arr_data);
-    if(v->field_vals) gc_mark_ptr(v->field_vals);
-    if(v->map_keys)   gc_mark_ptr(v->map_keys);
-    if(v->map_vals)   gc_mark_ptr(v->map_vals);
-    if(v->buf_data)   gc_mark_str((char*)v->buf_data);
-    if(v->ten_data)   gc_mark_str((char*)v->ten_data);
-    /* closure environment — scan its local bindings */
-    if(v->type == YS_FN && v->fn_env){
-        Env *fe = (Env*)v->fn_env;
-        for(int i=0; i<fe->count; i++) gc_mark_val(&fe->vals[i]);
+    switch(v->type){
+        case YS_STR:
+        case YS_ERR:
+            if(v->sval) gc_mark_str(v->sval);
+            break;
+        case YS_ARR:
+            if(v->arr_data) gc_mark_ptr(v->arr_data);
+            break;
+        case YS_BUF:
+            if(v->buf_data) gc_mark_str((char*)v->buf_data);
+            break;
+        case YS_TENSOR:
+            if(v->ten_data) gc_mark_str((char*)v->ten_data);
+            break;
+        case YS_CAP:
+            if(v->cap_obj) gc_mark_str((char*)v->cap_obj);
+            break;
+        case YS_STRUCT:
+            if(v->st_obj){
+                gc_mark_str((char*)v->st_obj);
+                if(v->st_obj->field_vals) gc_mark_ptr(v->st_obj->field_vals);
+            }
+            break;
+        case YS_MAP:
+            if(v->map_obj){
+                gc_mark_str((char*)v->map_obj);
+                if(v->map_obj->keys) gc_mark_ptr(v->map_obj->keys);
+                if(v->map_obj->vals) gc_mark_ptr(v->map_obj->vals);
+            }
+            break;
+        case YS_FN:
+            if(v->fn_env){
+                Env *fe = (Env*)v->fn_env;
+                for(int i=0; i<fe->count; i++) gc_mark_val(&fe->vals[i]);
+            }
+            break;
+        default:
+            break;
     }
 }
 
@@ -333,18 +360,14 @@ void env_def(Env *e,const char *name,Val v){
 static char g_empty_str[1] = {0};
 
 Val make_nil(void){
-    Val r; r.type=YS_NIL; r.ival=0; r.fval=0; r.bval=0;
-    r.sval=g_empty_str; r.slen=0;
-    r.fn_node=0; r.fn_env=0; r.cap_fd=-1; r.cap_perm=0;
-    r.cap_path[0]=0; r.arr_data=0; r.arr_len=0; r.arr_cap=0;
-    r.struct_name[0]=0; r.field_vals=0; r.field_names=0; r.field_count=0;
-    r.map_keys=0; r.map_vals=0; r.map_len=0; r.map_cap=0;
-    r.buf_data=0; r.buf_len=0; r.ten_data=0; r.ten_len=0;
+    Val r;
+    memset(&r, 0, sizeof(r));
+    r.type = YS_NIL;
     return r;
 }
 Val make_int(int64_t v){Val r=make_nil();r.type=YS_INT;r.ival=v;return r;}
 Val make_float(double v){Val r=make_nil();r.type=YS_FLOAT;r.fval=v;return r;}
-Val make_bool(int v){Val r=make_nil();r.type=YS_BOOL;r.bval=v;r.ival=v;return r;}
+Val make_bool(int v){Val r=make_nil();r.type=YS_BOOL;r.ival=v?1:0;return r;}
 Val make_err(const char *msg){
     Val r=make_nil(); r.type=YS_ERR;
     if(!msg) msg="";
@@ -389,8 +412,30 @@ Val make_tensor(int len){
 }
 Val make_cap(const char *path,int perm,int64_t fd){
     Val r=make_nil(); r.type=YS_CAP;
-    r.cap_fd=fd; r.cap_perm=perm;
-    int i=0; while(path[i]&&i<127){r.cap_path[i]=path[i];i++;} r.cap_path[i]=0;
+    r.cap_obj = (YsCapObj*)gc_alloc_str((int)sizeof(YsCapObj));
+    memset(r.cap_obj, 0, sizeof(YsCapObj));
+    r.cap_obj->fd=fd; r.cap_obj->perm=perm;
+    int i=0; while(path[i]&&i<127){r.cap_obj->path[i]=path[i];i++;} r.cap_obj->path[i]=0;
+    return r;
+}
+
+Val make_struct_val(const char *name, int fc){
+    Val r=make_nil(); r.type=YS_STRUCT;
+    r.st_obj = (YsStructObj*)gc_alloc_str((int)sizeof(YsStructObj));
+    memset(r.st_obj, 0, sizeof(YsStructObj));
+    if(name){ snprintf(r.st_obj->name, sizeof(r.st_obj->name), "%s", name); }
+    r.st_obj->field_count = fc;
+    if(fc > 0){
+        r.st_obj->field_vals = alloc_fld(fc);
+        r.st_obj->field_names = alloc_nm(fc);
+    }
+    return r;
+}
+
+Val make_map_val(void){
+    Val r=make_nil(); r.type=YS_MAP;
+    r.map_obj = (YsMapObj*)gc_alloc_str((int)sizeof(YsMapObj));
+    memset(r.map_obj, 0, sizeof(YsMapObj));
     return r;
 }
 
@@ -399,7 +444,7 @@ int64_t val_int(Val v){
     if(v.type==YS_INT)   return v.ival;
     if(v.type==YS_FLOAT) return (int64_t)v.fval;
     if(v.type==YS_BOOL)  return v.bval;
-    if(v.type==YS_CAP)   return v.cap_fd;
+    if(v.type==YS_CAP)   return v.cap_obj->fd;
     if(v.type==YS_ARR)   return v.arr_len;
     return 0;
 }
@@ -412,7 +457,7 @@ int val_bool(Val v){
     if(v.type==YS_INT)  return v.ival!=0;
     if(v.type==YS_STR)  return v.sval[0]!=0;
     if(v.type==YS_ARR)  return v.arr_len>0;
-    if(v.type==YS_CAP)  return v.cap_fd>=0;
+    if(v.type==YS_CAP)  return v.cap_obj->fd>=0;
     return 0;
 }
 
@@ -428,8 +473,6 @@ void int_to_str(int64_t n,char *buf){
 /*  Print value  */
 void ys_print_val(Val v){
     if(v.type==YS_INT){
-       
-        if(v.sval[0] && strchr(v.sval,'.')){ ys_print(v.sval); return; }
         char b[24]; int_to_str(v.ival,b); puts(b);
     } else if(v.type==YS_FLOAT){
         char b[64];
@@ -454,15 +497,15 @@ void ys_print_val(Val v){
         }
         puts("]");
     } else if(v.type==YS_STRUCT){
-        puts(v.struct_name); puts("{");
-        for(int i=0;i<v.field_count;i++){
+        puts(v.st_obj->name); puts("{");
+        for(int i=0;i<v.st_obj->field_count;i++){
             if(i>0) puts(", ");
-            puts(v.field_names[i]); puts(": ");
-            ys_print_val(v.field_vals[i]);
+            puts(v.st_obj->field_names[i]); puts(": ");
+            ys_print_val(v.st_obj->field_vals[i]);
         }
         puts("}");
     } else if(v.type==YS_CAP){
-        puts("<cap:"); puts(v.cap_path); puts(">");
+        puts("<cap:"); puts(v.cap_obj->path); puts(">");
     } else if(v.type==YS_BUF){
         char tb[64]; snprintf(tb,sizeof(tb),"<buf:%d bytes>",v.buf_len); puts(tb);
     } else if(v.type==YS_TENSOR){
@@ -526,9 +569,8 @@ int ys_vals_equal(Val a, Val b){
     }
     switch(a.type){
         case YS_NIL:   return 1;
-        case YS_INT:   if(a.ival!=b.ival) return 0;
-                       if(a.sval&&b.sval&&a.sval[0]&&b.sval[0]) return strcmp(a.sval,b.sval)==0; /* enum tag */
-                       return 1;
+        case YS_INT:   return a.ival==b.ival;
+        case YS_ENUM:  return strcmp(a.sval?a.sval:"",b.sval?b.sval:"")==0;
         case YS_FLOAT: return a.fval==b.fval;
         case YS_BOOL:  return a.bval==b.bval;
         case YS_STR:
@@ -540,10 +582,10 @@ int ys_vals_equal(Val a, Val b){
             for(int i=0;i<a.arr_len;i++) if(!ys_vals_equal(a.arr_data[i],b.arr_data[i])) return 0;
             return 1;
         case YS_STRUCT:
-            if(strcmp(a.struct_name,b.struct_name)!=0||a.field_count!=b.field_count) return 0;
-            for(int i=0;i<a.field_count;i++){
-                if(strcmp(a.field_names[i],b.field_names[i])!=0) return 0;
-                if(!ys_vals_equal(a.field_vals[i],b.field_vals[i])) return 0;
+            if(strcmp(a.st_obj->name,b.st_obj->name)!=0||a.st_obj->field_count!=b.st_obj->field_count) return 0;
+            for(int i=0;i<a.st_obj->field_count;i++){
+                if(strcmp(a.st_obj->field_names[i],b.st_obj->field_names[i])!=0) return 0;
+                if(!ys_vals_equal(a.st_obj->field_vals[i],b.st_obj->field_vals[i])) return 0;
             }
             return 1;
         case YS_BUF:
@@ -910,9 +952,9 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
            
             Val obj=eval_node(n->left->left,env);
             if(obj.type==YS_STRUCT){
-                for(int i=0;i<obj.field_count;i++){
-                    if(strcmp_u(obj.field_names[i],n->left->name)==0){
-                        obj.field_vals[i]=v;
+                for(int i=0;i<obj.st_obj->field_count;i++){
+                    if(strcmp_u(obj.st_obj->field_names[i],n->left->name)==0){
+                        obj.st_obj->field_vals[i]=v;
                         break;
                     }
                 }
@@ -950,15 +992,15 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
         }
         Val obj=eval_node(n->left,env);
         if(obj.type==YS_STRUCT){
-            for(int i=0;i<obj.field_count;i++){
-                if(strcmp_u(obj.field_names[i],n->name)==0)
-                    return obj.field_vals[i];
+            for(int i=0;i<obj.st_obj->field_count;i++){
+                if(strcmp_u(obj.st_obj->field_names[i],n->name)==0)
+                    return obj.st_obj->field_vals[i];
             }
             ys_error(g_cur_line,0,"unknown struct field");
             return make_nil();
         }
        
-        if(obj.type==YS_INT && obj.sval[0]=='e' && obj.sval[1]=='n'
+        if(obj.type==YS_ENUM && obj.sval && obj.sval[0]=='e' && obj.sval[1]=='n'
            && obj.sval[2]=='u' && obj.sval[3]=='m' && obj.sval[4]==':'){
             /* look up "EnumName.Variant" in env */
             char qname[128];
@@ -978,9 +1020,9 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
         /* struct field access via index */
         if(arr.type==YS_STRUCT){
             const char *fname=n->right->sval;
-            for(int j=0;j<arr.field_count;j++)
-                if(strcmp_u(arr.field_names[j],fname)==0)
-                    return arr.field_vals[j];
+            for(int j=0;j<arr.st_obj->field_count;j++)
+                if(strcmp_u(arr.st_obj->field_names[j],fname)==0)
+                    return arr.st_obj->field_vals[j];
             return make_nil();
         }
         if(arr.type!=YS_ARR||!arr.arr_data) return make_nil();
@@ -1024,8 +1066,8 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
             ev.sval=gc_strdup(qname);
             env_def(env,qname,ev);
         }
-        /* sentinel: env["Direction"] = int(4) with sval="enum:Direction" */
-        Val meta=make_nil(); meta.type=YS_INT; meta.ival=(int64_t)n->stmtc;
+        /* sentinel: env["Direction"] = YS_ENUM with sval="enum:Direction" */
+        Val meta=make_nil(); meta.type=YS_ENUM;
         char mbuf[160];
         snprintf(mbuf,sizeof(mbuf),"enum:%s",n->name);
         meta.slen=(int)strlen(mbuf);
@@ -1052,17 +1094,14 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
 
     /*  Struct literal  */
     case ND_STRUCT_LIT:{
-        Val v=make_nil(); v.type=YS_STRUCT;
-        int ni=0;
-        while(n->name[ni]&&ni<31){v.struct_name[ni]=n->name[ni];ni++;}
-        v.struct_name[ni]=0;
-        v.field_count=n->argc;
-        v.field_vals=alloc_fld(n->argc);
+        Val v = make_struct_val(n->name, 0);
+        v.st_obj->field_count=n->argc;
+        v.st_obj->field_vals=alloc_fld(n->argc);
         {   const char *nm[64]; int nn=n->argc<64?n->argc:64;
             for(int i=0;i<nn;i++) nm[i]=n->field_names[i];
-            v.field_names=ys_intern_names(nm,nn);
+            v.st_obj->field_names=ys_intern_names(nm,nn);
         }
-        for(int i=0;i<n->argc;i++) v.field_vals[i]=eval_node(n->args[i],env);
+        for(int i=0;i<n->argc;i++) v.st_obj->field_vals[i]=eval_node(n->args[i],env);
         return v;
     }
 
@@ -1090,7 +1129,7 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
         /* Short-circuit value-preserving evaluation for OR / AND */
         if(n->op == TK_OR){
             Val L = eval_node(n->left, env);
-            int is_err = (L.type==YS_ERR) || (L.type==YS_STRUCT && strcmp_u(L.struct_name,"Error")==0);
+            int is_err = (L.type==YS_ERR) || (L.type==YS_STRUCT && strcmp_u(L.st_obj->name,"Error")==0);
             if(!is_err && val_bool(L)) return L;
             return eval_node(n->right, env);
         }
@@ -1304,9 +1343,9 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
         /* store message in stable global string */
         if(thrown.type==YS_STRUCT){
             /* Error struct — extract .message field */
-            for(int _fi=0;_fi<thrown.field_count;_fi++){
-                if(thrown.field_names[_fi][0]=='m'&&thrown.field_names[_fi][1]=='e'){
-                    Val _mv=thrown.field_vals[_fi];
+            for(int _fi=0;_fi<thrown.st_obj->field_count;_fi++){
+                if(thrown.st_obj->field_names[_fi][0]=='m'&&thrown.st_obj->field_names[_fi][1]=='e'){
+                    Val _mv=thrown.st_obj->field_vals[_fi];
                     int ci=0; while(_mv.sval[ci]&&ci<510){g_throw_msg[ci]=_mv.sval[ci];ci++;}
                     g_throw_msg[ci]=0; break;
                 }
@@ -1434,13 +1473,13 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
             if(strncmp(qname,"y.",2)==0||strncmp(qname,"chan.",5)==0||qname[0]=='@')
                 return call_builtin(qname,n->args,n->argc,env);
             Val obj_val=eval_node(n->left,env);
-            if(obj_val.type==YS_STRUCT && strcmp_u(obj_val.struct_name,"Chan")==0){
+            if(obj_val.type==YS_STRUCT && strcmp_u(obj_val.st_obj->name,"Chan")==0){
                 return ys_chan_method(obj_val,n->name,n->args,n->argc,env);
             }
             /* impl method call: look up method in registry */
             if(obj_val.type==YS_STRUCT){
                 for(int mi2=0;mi2<nmethods;mi2++){
-                    if(strcmp_u(methods[mi2].struct_name,obj_val.struct_name)==0
+                    if(strcmp_u(methods[mi2].struct_name,obj_val.st_obj->name)==0
                     && strcmp_u(methods[mi2].method_name,n->name)==0){
                         Node *fd=methods[mi2].fn_node;
                         Env *fe=env_new(env);
@@ -1472,13 +1511,13 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
                     }
                 }
                 /* field access or field fn call */
-                for(int fi=0;fi<obj_val.field_count;fi++){
-                    if(strcmp_u(obj_val.field_names[fi],n->name)==0){
-                        Val fv2=obj_val.field_vals[fi];
+                for(int fi=0;fi<obj_val.st_obj->field_count;fi++){
+                    if(strcmp_u(obj_val.st_obj->field_names[fi],n->name)==0){
+                        Val fv2=obj_val.st_obj->field_vals[fi];
                         if(fv2.type==YS_FN&&fv2.fn_node){
                             return call_module_fn(&fv2,n,env);
                         }
-                        return obj_val.field_vals[fi];
+                        return obj_val.st_obj->field_vals[fi];
                     }
                 }
             }
@@ -1589,18 +1628,16 @@ __attribute__((noinline)) Val eval_node(Node *n,Env *env){
         Env *menv=env_new(NULL); /* isolated namespace */
         for(int i=0;i<mprog->stmtc;i++) eval_node(mprog->stmts[i],menv);
         /* collect all definitions into a module Val (YS_STRUCT) */
-        Val mod=make_nil(); mod.type=YS_STRUCT;
-        int nl2=str_len_u(n->name)<31?str_len_u(n->name):31;
-        for(int i=0;i<nl2;i++) { mod.struct_name[i]=n->name[i]; } mod.struct_name[nl2]=0;
-        mod.field_count=menv->count;
-        mod.field_vals=alloc_fld(menv->count+1);
-        mod.field_names=alloc_nm(menv->count+1);
+        Val mod = make_struct_val(n->name, 0);
+        mod.st_obj->field_count=menv->count;
+        mod.st_obj->field_vals=alloc_fld(menv->count+1);
+        mod.st_obj->field_names=alloc_nm(menv->count+1);
         for(int i=0;i<menv->count;i++){
-            for(int j=0;j<32;j++) mod.field_names[i][j]=menv->names[i][j];
-            mod.field_vals[i]=menv->vals[i];
+            for(int j=0;j<32;j++) mod.st_obj->field_names[i][j]=menv->names[i][j];
+            mod.st_obj->field_vals[i]=menv->vals[i];
            
-            if(mod.field_vals[i].type==YS_FN && !mod.field_vals[i].fn_env)
-                mod.field_vals[i].fn_env=(void*)menv;
+            if(mod.st_obj->field_vals[i].type==YS_FN && !mod.st_obj->field_vals[i].fn_env)
+                mod.st_obj->field_vals[i].fn_env=(void*)menv;
         }
         env_def(env,n->name,mod);
         return mod;
@@ -1682,8 +1719,8 @@ Val eval_block(Node *b,Env *parent){
         for(int i=0;i<last.arr_len;i++)
             if(last.arr_data[i].type==YS_FN && last.arr_data[i].fn_env==(void*)e){ escaped=1; break; }
     } else if(last.type==YS_STRUCT){
-        for(int i=0;i<last.field_count;i++)
-            if(last.field_vals[i].type==YS_FN && last.field_vals[i].fn_env==(void*)e){ escaped=1; break; }
+        for(int i=0;i<last.st_obj->field_count;i++)
+            if(last.st_obj->field_vals[i].type==YS_FN && last.st_obj->field_vals[i].fn_env==(void*)e){ escaped=1; break; }
     }
     if(!escaped) env_free(e);  
     return last;
@@ -1771,7 +1808,7 @@ void register_impl_methods_public(Node *impl_node){
 Val call_method_public(Val obj, const char *method_name, Val *argv, int argc){
     if(obj.type==YS_STRUCT){
         for(int mi=0; mi<nmethods; mi++){
-            if(strcmp_u(methods[mi].struct_name,obj.struct_name)==0
+            if(strcmp_u(methods[mi].struct_name,obj.st_obj->name)==0
             && strcmp_u(methods[mi].method_name,method_name)==0){
                 Node *fd=methods[mi].fn_node;
                 Env *fe=env_new(NULL);
@@ -1790,9 +1827,9 @@ Val call_method_public(Val obj, const char *method_name, Val *argv, int argc){
             }
         }
        
-        for(int fi=0; fi<obj.field_count; fi++){
-            if(strcmp_u(obj.field_names[fi],method_name)==0){
-                Val fv=obj.field_vals[fi];
+        for(int fi=0; fi<obj.st_obj->field_count; fi++){
+            if(strcmp_u(obj.st_obj->field_names[fi],method_name)==0){
+                Val fv=obj.st_obj->field_vals[fi];
                 if(fv.type==YS_FN && fv.fn_node && fv.fn_env)
                     return call_closure_public((Node*)fv.fn_node,(Env*)fv.fn_env,argv,argc);
                 return fv;
@@ -1818,19 +1855,16 @@ Val eval_module_public(const char *raw_path, const char *ns_name){
     Node *mprog=parse_program(&ml);
     Env *menv=env_new(NULL); /* isolated namespace */
     for(int i=0;i<mprog->stmtc;i++) eval_node(mprog->stmts[i],menv);
-    Val mod=make_nil(); mod.type=YS_STRUCT;
-    int nl2=str_len_u(ns_name)<31?str_len_u(ns_name):31;
-    for(int i=0;i<nl2;i++) mod.struct_name[i]=ns_name[i];
-    mod.struct_name[nl2]=0;
-    mod.field_count=menv->count;
-    mod.field_vals=alloc_fld(menv->count+1);
-    mod.field_names=alloc_nm(menv->count+1);
+    Val mod = make_struct_val(ns_name, 0);
+    mod.st_obj->field_count=menv->count;
+    mod.st_obj->field_vals=alloc_fld(menv->count+1);
+    mod.st_obj->field_names=alloc_nm(menv->count+1);
     for(int i=0;i<menv->count;i++){
-        for(int j=0;j<32;j++) mod.field_names[i][j]=menv->names[i][j];
-        mod.field_vals[i]=menv->vals[i];
+        for(int j=0;j<32;j++) mod.st_obj->field_names[i][j]=menv->names[i][j];
+        mod.st_obj->field_vals[i]=menv->vals[i];
        
-        if(mod.field_vals[i].type==YS_FN && !mod.field_vals[i].fn_env)
-            mod.field_vals[i].fn_env=(void*)menv;
+        if(mod.st_obj->field_vals[i].type==YS_FN && !mod.st_obj->field_vals[i].fn_env)
+            mod.st_obj->field_vals[i].fn_env=(void*)menv;
     }
     return mod;
 }

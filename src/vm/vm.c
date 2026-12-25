@@ -425,18 +425,16 @@ static VMResult run(void){
                 int fidxs[8];
                 for(int i=0; i<fcount; i++) fidxs[i] = read_u16(frame);
                 /* Build the struct Val */
-                Val v = make_nil(); v.type = YS_STRUCT;
-                const char *sname = frame->chunk->constants[nameidx].sval;
-                strncpy(v.struct_name, sname?sname:"", 31);
-                v.field_count = fcount;
-                v.field_vals  = alloc_arr(fcount > 0 ? fcount : 1);
+                Val v = make_struct_val(frame->chunk->constants[nameidx].sval, 0);
+                v.st_obj->field_count = fcount;
+                v.st_obj->field_vals  = alloc_arr(fcount > 0 ? fcount : 1);
                 /* Field-name table: shared per layout (was a malloc per instance that leaked). */
                 const char *fn_ptrs[8];
                 for(int i=0;i<fcount;i++) fn_ptrs[i]=frame->chunk->constants[fidxs[i]].sval;
-                v.field_names = ys_intern_names(fn_ptrs,fcount);
+                v.st_obj->field_names = ys_intern_names(fn_ptrs,fcount);
                 /* Pop field values: they were pushed field[0]..field[N-1] so
                    field[N-1] is on top. Fill in reverse. */
-                for(int i = fcount-1; i >= 0; i--) v.field_vals[i] = vm_pop();
+                for(int i = fcount-1; i >= 0; i--) v.st_obj->field_vals[i] = vm_pop();
                 vm_push(v);
                 break;
             }
@@ -446,14 +444,14 @@ static VMResult run(void){
                 const char *fname = frame->chunk->constants[nameidx].sval;
                 Val obj = vm_pop();
                 Val result = make_nil();
-                if(obj.type == YS_STRUCT && obj.field_vals && obj.field_names && fname){
-                    for(int i=0; i<obj.field_count; i++){
-                        if(strcmp_u(obj.field_names[i], fname)==0){
-                            result = obj.field_vals[i];
+                if(obj.type == YS_STRUCT && obj.st_obj->field_vals && obj.st_obj->field_names && fname){
+                    for(int i=0; i<obj.st_obj->field_count; i++){
+                        if(strcmp_u(obj.st_obj->field_names[i], fname)==0){
+                            result = obj.st_obj->field_vals[i];
                             break;
                         }
                     }
-                } else if(obj.type==YS_INT && obj.sval && fname
+                } else if(obj.type==YS_ENUM && obj.sval && fname
                           && obj.sval[0]=='e' && obj.sval[1]=='n' && obj.sval[2]=='u'
                           && obj.sval[3]=='m' && obj.sval[4]==':'){
                    
@@ -472,10 +470,10 @@ static VMResult run(void){
                 const char *fname = frame->chunk->constants[nameidx].sval;
                 Val newval = vm_pop();
                 Val obj    = vm_pop();
-                if(obj.type == YS_STRUCT && obj.field_vals && obj.field_names && fname){
-                    for(int i=0; i<obj.field_count; i++){
-                        if(strcmp_u(obj.field_names[i], fname)==0){
-                            obj.field_vals[i] = newval; /* mutates through GC ptr */
+                if(obj.type == YS_STRUCT && obj.st_obj->field_vals && obj.st_obj->field_names && fname){
+                    for(int i=0; i<obj.st_obj->field_count; i++){
+                        if(strcmp_u(obj.st_obj->field_names[i], fname)==0){
+                            obj.st_obj->field_vals[i] = newval; /* mutates through GC ptr */
                             break;
                         }
                     }

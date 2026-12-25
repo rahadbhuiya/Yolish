@@ -354,6 +354,15 @@ static void emit_call(FILE *out, Node *n) {
         {"y.reverse",           "ys_arr_reverse",       1},
         {"y.array.join",        "ys_arr_join",          2},
         {"y.join",              "ys_arr_join",          2},
+        {"y.net.connect",       "ys_net_connect",       2},
+        {"y.net.listen",        "ys_net_listen",        2},
+        {"y.net.accept",        "ys_net_accept",        1},
+        {"y.net.send",          "ys_net_send",          2},
+        {"y.net.recv",          "ys_net_recv",          2},
+        {"y.net.close",         "ys_net_close",         1},
+        {"y.net.last_error",    "ys_net_last_error",    0},
+        {"y.http.get",          "ys_http_get",          1},
+        {"y.http.post",         "ys_http_post",         3},
     };
     for (size_t i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++) {
         if (strcmp(cname, builtins[i].ys) == 0) {

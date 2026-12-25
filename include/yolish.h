@@ -95,36 +95,43 @@ struct Node {
 /* Value forward declaration */
 typedef struct Val Val;
 
+typedef struct {
+    int64_t fd;
+    int     perm;
+    char    path[128];
+} YsCapObj;
+
+typedef struct {
+    char  name[32];
+    Val  *field_vals;
+    char (*field_names)[32];
+    int   field_count;
+} YsStructObj;
+
+typedef struct {
+    Val *keys;
+    Val *vals;
+    int  len;
+    int  cap;
+} YsMapObj;
+
 /* Array storage */
 #define MAX_ARR 512
 struct Val {
-    int      type;
-    int64_t  ival;
-    double   fval;
-    int      bval;
-    char    *sval;    
-    int      slen;     /* cached strlen(sval), avoids repeated scans */
-    Node    *fn_node;
-    void    *fn_env;
-    int64_t  cap_fd;
-    int      cap_perm;
-    char     cap_path[128];
-    Val     *arr_data;
-    int      arr_len;
-    int      arr_cap; 
-    char     struct_name[32];
-    Val     *field_vals;
-    char   (*field_names)[32];
-    int      field_count;
-   
-    Val     *map_keys;
-    Val     *map_vals;
-    int      map_len;
-    int      map_cap;
-    uint8_t *buf_data;
-    int      buf_len;
-    float   *ten_data;
-    int      ten_len;
+    int type;
+    union {
+        int64_t ival;
+        int     bval;
+        double  fval;
+        struct { char *sval; int slen; };
+        struct { Node *fn_node; void *fn_env; };
+        struct { Val *arr_data; int arr_len; int arr_cap; };
+        struct { uint8_t *buf_data; int buf_len; };
+        struct { float *ten_data; int ten_len; };
+        YsCapObj    *cap_obj;
+        YsStructObj *st_obj;
+        YsMapObj    *map_obj;
+    };
 };
 
 /* Value type constants */
@@ -141,6 +148,7 @@ struct Val {
 #define YS_MAP    10
 #define YS_BUF    11
 #define YS_TENSOR 12
+#define YS_ENUM   13
 
 /* Environment */
 
@@ -232,6 +240,8 @@ extern int g_sandbox;
 void ys_cap_grant(const char *name);
 /* Field-name tables for struct values: one shared, immutable table per distinct layout. */
 char (*ys_intern_names(const char **names,int n))[32];
+Val make_struct_val(const char *name, int fc);
+Val make_map_val(void);
 /* Hard limits (raise deliberately, never silently). */
 #define YS_MAX_CALL_DEPTH   6000
 #define YS_MAX_STR_BYTES    (256LL*1024*1024)

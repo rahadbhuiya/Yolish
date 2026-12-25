@@ -44,6 +44,8 @@ void env_restore(int saved);
 Val make_err(const char *msg);
 Val make_str_n(const char *s, int len);
 Val make_cap(const char *path, int perm, int64_t fd);
+Val make_struct_val(const char *name, int fc);
+Val make_map_val(void);
 int64_t val_int(Val v);
 void int_to_str(int64_t n, char *buf);
 Val eval_node(Node *n, Env *env);

@@ -141,16 +141,15 @@ static void scan_free_idents(Node *n, NameSet *out){
 }
 
 static Val bc_nil(void){
-    Val r; r.type=YS_NIL; r.ival=0; r.fval=0; r.bval=0;
-    r.sval=""; r.slen=0; r.fn_node=0; r.fn_env=0; r.cap_fd=-1; r.cap_perm=0;
-    r.cap_path[0]=0; r.arr_data=0; r.arr_len=0; r.arr_cap=0;
-    r.struct_name[0]=0; r.field_vals=0; r.field_names=0; r.field_count=0;
+    Val r;
+    memset(&r, 0, sizeof(r));
+    r.type = YS_NIL;
     return r;
 }
 static Val bc_int(int64_t v){ Val r=bc_nil(); r.type=YS_INT; r.ival=v; return r; }
 static Val bc_float(double v){ Val r=bc_nil(); r.type=YS_FLOAT; r.fval=v; return r; }
 __attribute__((unused))
-static Val bc_bool(int v){ Val r=bc_nil(); r.type=YS_BOOL; r.bval=v; r.ival=v; return r; }
+static Val bc_bool(int v){ Val r=bc_nil(); r.type=YS_BOOL; r.ival=v?1:0; return r; }
 static Val bc_str(const char *s,int len){
     Val r=bc_nil(); r.type=YS_STR;
     char *buf=(char*)malloc((size_t)len+1);
@@ -917,9 +916,8 @@ static void compile_node_inner(Node *n){
         }
         char mbuf[160];
         snprintf(mbuf,sizeof(mbuf),"enum:%s",n->name);
-        Val meta=bc_int((int64_t)n->stmtc);
-        Val ms=bc_str(mbuf,(int)strlen(mbuf));
-        meta.sval=ms.sval; meta.slen=ms.slen;
+        Val meta=bc_str(mbuf,(int)strlen(mbuf));
+        meta.type=YS_ENUM;
         emit_const(meta,line);
         emit_declare(n->name,line);
         break;

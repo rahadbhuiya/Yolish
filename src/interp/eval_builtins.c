@@ -482,7 +482,7 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
         Val v=eval_node(args[s0],env);
        
         int is_err = (v.type==YS_ERR) ||
-                     (v.type==YS_STRUCT && strcmp_u(v.struct_name,"Error")==0);
+                     (v.type==YS_STRUCT && strcmp_u(v.st_obj->name,"Error")==0);
         return make_bool(is_err);
     }
 
@@ -524,18 +524,15 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
         Val code=make_int(0);
         if(argc>s0+1) code=eval_node(args[s0+1],env);
         /* build Error struct */
-        Val v=make_nil(); v.type=YS_STRUCT;
-        v.struct_name[0]='E';v.struct_name[1]='r';v.struct_name[2]='r';
-        v.struct_name[3]='o';v.struct_name[4]='r';v.struct_name[5]=0;
-        v.field_vals=alloc_fld(2); v.field_names=alloc_nm(2); v.field_count=2;
+        Val v = make_struct_val("Error", 2);
         /* field 0: message */
         const char *f0="message";
-        for(int i=0;f0[i];i++) { v.field_names[0][i]=f0[i]; } v.field_names[0][7]=0;
-        v.field_vals[0]=msg;
+        for(int i=0;f0[i];i++) { v.st_obj->field_names[0][i]=f0[i]; } v.st_obj->field_names[0][7]=0;
+        v.st_obj->field_vals[0]=msg;
         /* field 1: code */
         const char *f1="code";
-        for(int i=0;f1[i];i++) { v.field_names[1][i]=f1[i]; } v.field_names[1][4]=0;
-        v.field_vals[1]=code;
+        for(int i=0;f1[i];i++) { v.st_obj->field_names[1][i]=f1[i]; } v.st_obj->field_names[1][4]=0;
+        v.st_obj->field_vals[1]=code;
         return v;
     }
 
@@ -566,7 +563,7 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
         int s=(argc>1)?1:0;
         Val cap=eval_node(args[s],env);
         if(cap.type!=YS_CAP) return make_str("");
-        FILE *fp=(FILE*)(uintptr_t)cap.cap_fd;
+        FILE *fp=(FILE*)(uintptr_t)cap.cap_obj->fd;
         static char rbuf[4096]; int n=(int)fread(rbuf,1,4095,fp);
         if(n<0) { n=0; } rbuf[n]=0; return make_str(rbuf);
     }
@@ -575,20 +572,20 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
         Val cap=eval_node(args[s],env);
         Val dat=eval_node(args[s+1],env);
         if(cap.type!=YS_CAP) return make_int(-1);
-        FILE *fp=(FILE*)(uintptr_t)cap.cap_fd;
+        FILE *fp=(FILE*)(uintptr_t)cap.cap_obj->fd;
         int n=(int)fwrite(dat.sval,1,str_len_u(dat.sval),fp);
         fflush(fp); return make_int(n);
     }
     if(strcmp_u(name,"cap.close")==0||strcmp_u(name,"close")==0){
         int s=(argc>1)?1:0;
         Val cap=eval_node(args[s],env);
-        if(cap.type==YS_CAP&&cap.cap_fd) fclose((FILE*)(uintptr_t)cap.cap_fd);
+        if(cap.type==YS_CAP&&cap.cap_obj->fd) fclose((FILE*)(uintptr_t)cap.cap_obj->fd);
         return make_nil();
     }
     if(strcmp_u(name,"cap.perm")==0||strcmp_u(name,"perm")==0){
         int s=(argc>1)?1:0;
         Val cap=eval_node(args[s],env);
-        return make_int(cap.type==YS_CAP?cap.cap_perm:0);
+        return make_int(cap.type==YS_CAP?cap.cap_obj->perm:0);
     }
 
    
@@ -913,7 +910,7 @@ Val call_builtin(const char *name,Node **args,int argc,Env *env){
         if(argc>s+1) fallback=eval_node(args[s+1],env);
         if(g_throwing) return make_nil();
         int is_err = (val.type==YS_NIL) || (val.type==YS_ERR) ||
-                     (val.type==YS_STRUCT && strcmp_u(val.struct_name,"Error")==0);
+                     (val.type==YS_STRUCT && strcmp_u(val.st_obj->name,"Error")==0);
         return is_err ? fallback : val;
     }
 

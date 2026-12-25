@@ -187,6 +187,71 @@ static int run_vm(const char *vfile) {
     return (r==VM_RUNTIME_ERROR)?1:0;
 }
 
+/*  ys.toml project manifest (init / build / run) */
+
+static int parse_ys_toml(char *name_out, size_t ncap, char *entry_out, size_t ecap, char *backend_out, size_t bcap) {
+    int tlen = 0;
+    char *txt = ys_read_file("ys.toml", &tlen);
+    if (!txt) {
+        fprintf(stderr, "ys: ys.toml not found in current directory (run 'ys init' first)\n");
+        return -1;
+    }
+    snprintf(name_out, ncap, "app");
+    snprintf(entry_out, ecap, "main.y");
+    snprintf(backend_out, bcap, "c");
+    char *line = txt;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        while (*line == ' ' || *line == '\t') line++;
+        if (*line && *line != '#' && *line != '[') {
+            char *eq = strchr(line, '=');
+            if (eq) {
+                *eq = 0;
+                char *k = line;
+                char *v = eq + 1;
+                size_t kl = strlen(k);
+                while (kl > 0 && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) k[--kl] = 0;
+                while (*v == ' ' || *v == '\t' || *v == '"') v++;
+                size_t vl = strlen(v);
+                while (vl > 0 && (v[vl - 1] == '\r' || v[vl - 1] == ' ' || v[vl - 1] == '\t' || v[vl - 1] == '"')) v[--vl] = 0;
+                if (strcmp(k, "name") == 0 && v[0]) snprintf(name_out, ncap, "%s", v);
+                else if (strcmp(k, "entry") == 0 && v[0]) snprintf(entry_out, ecap, "%s", v);
+                else if (strcmp(k, "backend") == 0 && v[0]) snprintf(backend_out, bcap, "%s", v);
+            }
+        }
+        line = nl ? (nl + 1) : NULL;
+    }
+    free(txt);
+    return 0;
+}
+
+static int run_init(const char *proj_name) {
+    const char *name = (proj_name && proj_name[0]) ? proj_name : "my_app";
+    FILE *tf = fopen("ys.toml", "rb");
+    if (tf) {
+        fclose(tf);
+        fprintf(stderr, "ys init: ys.toml already exists\n");
+        return 1;
+    }
+    tf = fopen("ys.toml", "wb");
+    if (!tf) { fprintf(stderr, "ys init: cannot create ys.toml\n"); return 1; }
+    fprintf(tf, "[package]\nname = \"%s\"\nversion = \"0.1.0\"\nentry = \"main.y\"\nbackend = \"c\"\n\n[dependencies]\n", name);
+    fclose(tf);
+    FILE *mf = fopen("main.y", "rb");
+    if (!mf) {
+        mf = fopen("main.y", "wb");
+        if (mf) {
+            fprintf(mf, "fn main() {\n    y.println(\"Hello from %s!\")\n}\n", name);
+            fclose(mf);
+        }
+    } else {
+        fclose(mf);
+    }
+    printf("Initialized Yolish project '%s' (ys.toml, main.y)\n", name);
+    return 0;
+}
+
 /*  Usage */
 
 static void usage(void){
@@ -194,7 +259,11 @@ static void usage(void){
         "Usage:\n"
         "  ys                         start REPL\n"
         "  ys <file.y>                interpret file\n"
+        "  ys init [name]             create ys.toml and main.y\n"
+        "  ys build                   build project defined in ys.toml\n"
+        "  ys run                     run project defined in ys.toml\n"
         "  ys -c <file.y>             compile to native binary\n"
+        "  ys -c --backend c <file.y> compile via C11 backend (-O2)\n"
         "  ys -c <file.y> -o <out>    compile with custom output name\n"
         "  ys -c <file.y> --target <t> compile for linux|windows|macos|exploidus\n"
         "  ys test <file.y>           run test blocks\n"
@@ -224,8 +293,27 @@ static int ys_real_main(int argc,char **argv){
     /* no args → REPL */
     if(argc==1){ run_repl(); return 0; }
 
-    /* subcommands: test / fmt / check */
+    /* subcommands: init / build / run / test / fmt / check / vm */
     if(argc>=2){
+        if(strcmp(argv[1],"init")==0){
+            return run_init(argc >= 3 ? argv[2] : "my_app");
+        }
+        if(strcmp(argv[1],"build")==0){
+            char pname[128], entry[256], backend[32];
+            if(parse_ys_toml(pname,sizeof(pname),entry,sizeof(entry),backend,sizeof(backend))!=0) return 1;
+            if(strcmp(backend,"c")==0){
+                char *bargv[] = { argv[0], "-c", "--backend", "c", entry, "-o", pname, NULL };
+                return ys_real_main(7, bargv);
+            }
+            char *bargv[] = { argv[0], "-c", entry, "-o", pname, NULL };
+            return ys_real_main(5, bargv);
+        }
+        if(strcmp(argv[1],"run")==0){
+            char pname[128], entry[256], backend[32];
+            if(parse_ys_toml(pname,sizeof(pname),entry,sizeof(entry),backend,sizeof(backend))!=0) return 1;
+            char *rargv[] = { argv[0], entry, NULL };
+            return ys_real_main(2, rargv);
+        }
         if(strcmp(argv[1],"test")==0){
             if(argc<3){ fprintf(stderr,"Usage: ys test <file.y>\n"); return 1; }
             return run_tests(argv[2]);
@@ -355,8 +443,16 @@ static int ys_real_main(int argc,char **argv){
             const char *cc = getenv("CC");
             if(!cc || !cc[0]) cc = "cc";
             const char *inc1 = orig_cwd[0] ? orig_cwd : ".";
-            snprintf(cmd,sizeof(cmd),"%s -std=c11 -O2 -I\"%s/include\" -I\"%s\" -Iinclude -I. \"%s\" -lm -pthread%s -o \"%s\"",
-                     cc, inc1, inc1, tmp_c, link_flags, outfile);
+            char bin_dir[512] = ".";
+            if (argv[0] && argv[0][0]) {
+                snprintf(bin_dir, sizeof(bin_dir), "%s", argv[0]);
+                int last_sep = -1;
+                for (int bi = 0; bin_dir[bi]; bi++) if (bin_dir[bi] == '/' || bin_dir[bi] == '\\') last_sep = bi;
+                if (last_sep >= 0) bin_dir[last_sep] = 0;
+                else snprintf(bin_dir, sizeof(bin_dir), ".");
+            }
+            snprintf(cmd,sizeof(cmd),"%s -std=c11 -O2 -I\"%s/include\" -I\"%s/include\" -I\"%s\" -Iinclude -I. \"%s\" -lm -pthread%s -o \"%s\"",
+                     cc, bin_dir, inc1, inc1, tmp_c, link_flags, outfile);
             int crc = system(cmd);
             remove(tmp_c);
             if(crc!=0){

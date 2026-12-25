@@ -774,23 +774,19 @@ Val ys_sys_builtin(const char *name, Node **args, int argc, Env *env, int *handl
 
     /* gc.stats() → struct { alloc, freed, live, threshold, cycle } */
     if(strcmp_u(name,"gc.stats")==0){
-        Val r=make_nil(); r.type=YS_STRUCT;
-        snprintf(r.struct_name,sizeof(r.struct_name),"%s","GCStats");
-        r.field_count=5;
-        r.field_vals  = alloc_fld(5);
-        r.field_names = alloc_nm(5);
+        Val r = make_struct_val("GCStats", 5);
         /* count live (non-freed) GC nodes */
         int live=0; GCNode *gn=gc_head; while(gn){live++;gn=gn->next;}
-        r.field_vals[0]=make_int(gc_total_alloc);
-        r.field_vals[1]=make_int(gc_total_freed);
-        r.field_vals[2]=make_int((int64_t)live);
-        r.field_vals[3]=make_int(gc_threshold);
-        r.field_vals[4]=make_int(gc_current_cycle);
-        snprintf(r.field_names[0],32,"%s","alloc");
-        snprintf(r.field_names[1],32,"%s","freed");
-        snprintf(r.field_names[2],32,"%s","live");
-        snprintf(r.field_names[3],32,"%s","threshold");
-        snprintf(r.field_names[4],32,"%s","cycle");
+        r.st_obj->field_vals[0]=make_int(gc_total_alloc);
+        r.st_obj->field_vals[1]=make_int(gc_total_freed);
+        r.st_obj->field_vals[2]=make_int((int64_t)live);
+        r.st_obj->field_vals[3]=make_int(gc_threshold);
+        r.st_obj->field_vals[4]=make_int(gc_current_cycle);
+        snprintf(r.st_obj->field_names[0],32,"%s","alloc");
+        snprintf(r.st_obj->field_names[1],32,"%s","freed");
+        snprintf(r.st_obj->field_names[2],32,"%s","live");
+        snprintf(r.st_obj->field_names[3],32,"%s","threshold");
+        snprintf(r.st_obj->field_names[4],32,"%s","cycle");
         return r;
     }
 
